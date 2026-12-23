@@ -1,6 +1,6 @@
 # Harmony patch inventory
 
-HitchScope targets SPT 5.0 (EFT 48982). The three settings under `Recording` are independent and default to enabled. Restart the client after changes. Disabling all three leaves frame and thread counters running without method probes or a callback file.
+HitchScope targets SPT 5.0 (EFT 48982). The three probe settings under `Recording` are independent and default to enabled. Restart the client after changes. Disabling all three leaves frame, thread and memory counters running without method probes or a callback file.
 
 | Setting | Detail kind | Coverage |
 | --- | --- | --- |

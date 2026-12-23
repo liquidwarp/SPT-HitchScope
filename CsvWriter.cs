@@ -79,13 +79,13 @@ internal sealed class CsvWriter : IDisposable
     private Counters _last;
 
     internal CsvWriter(string path, string? callPath = null, int minUs = 500, int minBytes = 4096,
-        string? methodPath = null)
+        string? methodPath = null, string? memoryPath = null)
     {
         if (callPath != null) _calls = new RingBuffer<Call>(32768);
         if (methodPath != null) _methods = new RingBuffer<MethodRow>(16384);
         _minTicks = (long)Math.Ceiling(minUs * (double)Stopwatch.Frequency / 1_000_000);
         _minBytes = minBytes;
-        _thread = new Thread(() => WriteFiles(path, callPath, methodPath)) { Name = "HitchScope CSV", IsBackground = true };
+        _thread = new Thread(() => WriteFiles(path, callPath, methodPath, memoryPath)) { Name = "HitchScope CSV", IsBackground = true };
         _thread.Start();
     }
 
@@ -113,7 +113,7 @@ internal sealed class CsvWriter : IDisposable
     {
         if (_previous == 0)
         {
-            _start = now;
+            Volatile.Write(ref _start, now);
         }
         else
         {
@@ -144,12 +144,13 @@ internal sealed class CsvWriter : IDisposable
     private static StreamWriter Open(string path) =>
         new(new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.Read));
 
-    private void WriteFiles(string path, string? callPath, string? methodPath)
+    private void WriteFiles(string path, string? callPath, string? methodPath, string? memoryPath)
     {
         try
         {
             using var file = Open(path);
             using var details = callPath == null ? null : Open(callPath);
+            using var memory = memoryPath == null ? null : Open(memoryPath);
             var line = new StringBuilder(512);
             file.WriteLine("frame,end_ms,gap_ms,update_to_late_ms,fixed_ticks,focused," +
                 "clr_main_alloc_bytes,clr_pause_ms,clr_gen0,clr_gen1,clr_gen2," +
@@ -164,6 +165,9 @@ internal sealed class CsvWriter : IDisposable
             file.Flush();
             details?.WriteLine("frame,start_ms,duration_ms,alloc_bytes,self_ms,self_alloc_bytes,mod,callback,kind");
             details?.Flush();
+            memory?.WriteLine("elapsed_ms,process_working_set_bytes,process_private_bytes,system_available_physical_bytes," +
+                "clr_total_alloc_bytes,clr_committed_bytes,clr_gc_index");
+            memory?.Flush();
             Action<Frame> writeFrame = frame => WriteFrame(file, line, frame);
             Action<Call> writeCall = call => WriteCall(details!, line, call);
             StreamWriter? methods = null;
@@ -184,9 +188,25 @@ internal sealed class CsvWriter : IDisposable
             };
             try
             {
+                long now = Stopwatch.GetTimestamp();
+                long nextFlush = now + 5 * Stopwatch.Frequency;
+                long nextSample = memory == null ? long.MaxValue : now + Stopwatch.Frequency;
                 while (true)
                 {
-                    bool last = _stop.Wait(5000);
+                    long wait = Math.Min(nextSample, nextFlush) - Stopwatch.GetTimestamp();
+                    bool last = _stop.Wait((int)Math.Ceiling(Ms(Math.Max(0, wait))));
+                    now = Stopwatch.GetTimestamp();
+                    if (memory != null && (last || now >= nextSample))
+                    {
+                        long start = Volatile.Read(ref _start);
+                        if (start != 0 && now >= start)
+                            WriteMemory(memory, line, now - start, MemorySample.Read());
+                        // After a stall, record only the actual observation, never catch-up rows.
+                        nextSample = now + Stopwatch.Frequency;
+                    }
+                    if (!last && now < nextFlush) continue;
+                    nextFlush = now + 5 * Stopwatch.Frequency;
+                    memory?.Flush();
                     _frames.Drain(writeFrame);
                     file.Flush();
                     _calls?.Drain(writeCall);
@@ -202,6 +222,15 @@ internal sealed class CsvWriter : IDisposable
     }
 
     private static double Ms(long ticks) => ticks * 1000.0 / Stopwatch.Frequency;
+
+    private static void WriteMemory(StreamWriter file, StringBuilder line, long elapsed, in MemorySample sample)
+    {
+        line.Clear();
+        line.Append(CultureInfo.InvariantCulture,
+            $"{Ms(elapsed):F3},{sample.WorkingSet},{sample.PrivateBytes},{sample.AvailablePhysical}," +
+            $"{sample.ClrTotalAllocated},{sample.ClrCommitted},{sample.ClrGcIndex}");
+        file.WriteLine(line);
+    }
 
     private static void AppendName(StringBuilder line, string? name)
     {

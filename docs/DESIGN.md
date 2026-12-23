@@ -16,6 +16,14 @@ The Unity thread reads both runtimes. CoreCLR allocation and collection counters
 
 [ThreadSample](../ThreadSample.cs) reads the Windows calling thread at Update and LateUpdate. The writer subtracts the opening sample from the closing and intermediate samples. `GetThreadTimes` supplies kernel plus user time in 100 ns units. Scheduling granularity can make short intervals read zero or exceed elapsed time. `QueryThreadCycleTime` supplies a separate activity counter. Compare cycles with nearby frames on the same machine. Clock frequency and scheduling can change. A failed counter, decreasing value or missing boundary yields -1. No CPU sample identifies a wait reason.
 
+### Memory over time
+
+The CSV worker reads [MemorySample](../MemorySample.cs) about once per second, even when Unity stops updating. The first Update publishes the stopwatch origin. Samples before that point are skipped. Each `memory-<UTC stamp>.csv` row records the actual elapsed milliseconds at the beginning of the read. A late worker takes one current sample and leaves a gap. Shutdown takes a final sample if recording started. Only the worker touches the memory file.
+
+On Windows, [process memory counters](https://learn.microsoft.com/en-us/windows/win32/api/psapi/ns-psapi-process_memory_counters_ex) supply the working set and private commit. [GlobalMemoryStatusEx](https://learn.microsoft.com/en-us/windows/win32/api/sysinfoapi/ns-sysinfoapi-memorystatusex) supplies available physical memory. Failed calls leave their own fields at `-1`.
+
+[`GC.GetTotalAllocatedBytes(false)`](https://learn.microsoft.com/en-us/dotnet/api/system.gc.gettotalallocatedbytes) includes all managed threads, including the recorder. The approximate counter avoids the cost of a precise read. [`GC.GetGCMemoryInfo()`](https://learn.microsoft.com/en-us/dotnet/api/system.gcmemoryinfo) supplies the GC index and committed bytes. Before the first GC, the index is zero and the writer reports `-1` for committed bytes. Sampling never requests a collection.
+
 ## Separate discovery from measurement
 
 | Component | Responsibility |
@@ -56,7 +64,7 @@ The CSV contains a value snapshot of those results. The writer can consume it af
 
 ## Bounded recording
 
-The Unity thread is the sole producer. One background thread drains independent fixed arrays through [RingBuffer<T>](../CsvWriter.cs). The producer publishes a completed slot by advancing the volatile head. The consumer snapshots the head at the start of each drain and advances the tail only after consuming a slot. One unused slot distinguishes full from empty.
+The Unity thread is the sole producer for the three queues. One background thread drains independent fixed arrays through [RingBuffer<T>](../CsvWriter.cs). The producer publishes a completed slot by advancing the volatile head. The consumer snapshots the head at the start of each drain and advances the tail only after consuming a slot. One unused slot distinguishes full from empty.
 
 | Stream | Usable rows | Overflow |
 | --- | ---: | --- |
@@ -66,7 +74,7 @@ The Unity thread is the sole producer. One background thread drains independent 
 
 Selected method counters are allocated during probe registration. They retain inclusive totals and the number of entries at selected-method depth zero. The meter reuses existing per-callback self totals and counts. At frame close, it publishes one value snapshot per active selected callback before resetting counters. Unlike individual call details, these rows have no duration or allocation filter. The writer creates the methods file on the first drain with data. An unfinished final frame has no method totals.
 
-The writer creates new files without overwriting an existing session, writes headers, then waits five seconds between drains. It reuses a string builder and formats numbers with invariant culture. Independent queues protect summary capacity during a detail burst. A batch can include callbacks from an interval still in progress.
+The writer creates new files without overwriting an existing session, writes headers, then drains the queues and flushes the files every five seconds. It reuses a string builder and formats numbers with invariant culture. Independent queues protect summary capacity during a detail burst. A batch can include callbacks from an interval still in progress.
 
 Normal shutdown signals the writer immediately and waits up to 1.5 seconds. A timeout produces a warning. A crash can lose buffered data. A writer error reaches the next Update, which stops recording and requests probe cleanup.
 

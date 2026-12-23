@@ -6,6 +6,7 @@ Use this guide for SPT 5.0 client performance investigations. Start with the use
 
 - Pair `frames-<UTC stamp>.csv` with `callbacks-<UTC stamp>.csv` in `BepInEx/HitchScope/` by the entire suffix. Keep sessions separate. The stamp identifies the launch. The elapsed clock starts at the first recorder Update.
 - From 0.6, also look for `methods-<UTC stamp>.csv` with the same suffix. It appears only after a selected method runs during a recorded interval. Check the configured `ManagedMethodTargets`, startup count, skipped targets and `dropped_methods` before interpreting missing rows.
+- From 0.7, pair `memory-<UTC stamp>.csv` by the same suffix. The CSV worker samples about once per second and once at shutdown. Its `elapsed_ms` uses the frame clock. A long frame can contain several samples. Keep each observation once, even if it falls in a frame gap or after the final completed interval.
 - Read the header before analyzing. Older files can lack columns such as `patch_probe_ms`, `main_cpu_ms` or `managed_calls`. Treat absent measurements as unknown. Detail files before 0.5 contain only Harmony patches. Use a CSV parser that handles quoted commas and doubled quotes in callback signatures. In PowerShell, use `Import-Csv -LiteralPath` and parse numeric values with invariant culture before sorting or comparing.
 - Start with the frame file. Each row describes the interval **from Update on `frame` to the next recorder Update**. Its bounds in milliseconds are `end_ms - gap_ms` and `end_ms`. Use this elapsed time for incident timestamps. Five-second disk batches have no bearing on measurement resolution.
 - Match details by session and `frame`. One interval can have zero or many detail rows. For large files, select frames of interest first, then stream the callbacks once. Aggregate details before joining them to frame summaries so a frame's totals appear once.
@@ -57,6 +58,14 @@ Patch totals, leaders and peaks use **self cost**, excluding other measured call
 - **CoreCLR** covers managed plugins and SPT client code. `clr_main_alloc_bytes` measures bytes allocated on the main thread. `clr_pause_ms` is the change in the runtime's cumulative GC pause counter. Check `clr_gen0`, `clr_gen1` and `clr_gen2` separately because the counts overlap. Check adjacent intervals for delayed reporting. A pause can overlap callback time.
 - **Unity IL2CPP** reports a collection-count delta in `unity_collections`, heap occupancy in `unity_used_bytes` and mode in `unity_gc_mode` (0 disabled, 1 enabled, 2 manual). A value of `-1` means unavailable. A constant zero can also be inconclusive. Heap changes do not measure bytes allocated, and collection counts give no pause duration.
 - Look for allocation pressure across the lead-up to an incident. An allocation spike or a coincident collection alone cannot identify which mod caused a pause.
+
+## Trace memory growth
+
+Use the first and last samples inside each raid and report their actual time span. For rates, divide changes by elapsed time. The last sample can be less than a second after the previous one. Treat `-1` as unavailable.
+
+- `process_working_set_bytes` tracks resident game process memory, including shared pages. `process_private_bytes` tracks private commit, which can include nonresident pages. `system_available_physical_bytes` measures remaining physical memory across the machine. These measures overlap.
+- `clr_total_alloc_bytes` is the approximate cumulative allocation count across all CoreCLR threads. Subtract two readings for allocation volume, including the main thread. This is not retained memory. Never add it to the working set or to `clr_main_alloc_bytes`.
+- `clr_committed_bytes` is the CoreCLR heap commit reported for `clr_gc_index`. Index 0 means no GC has reported yet. An unchanged index can leave the same snapshot throughout a no-GC raid. Compare the process counters for live growth and `unity_used_bytes` in the frame file for Unity heap occupancy.
 
 ## Report the evidence
 

@@ -23,6 +23,7 @@ static class Program
         {
             TestFrames();
             TestThreadSamples();
+            TestMemorySamples();
             TestRaidTransitions();
             TestCsvNames();
             TestBatching();
@@ -141,6 +142,44 @@ static class Program
         }
     }
 
+    private static void TestMemorySamples()
+    {
+        GC.Collect();
+        var before = MemorySample.Read();
+        var worker = new Thread(() => GC.KeepAlive(new byte[2 * 1024 * 1024]));
+        worker.Start();
+        worker.Join();
+        var after = MemorySample.Read();
+        Check(after.ClrTotalAllocated - before.ClrTotalAllocated >= 1024 * 1024,
+            "All-thread allocation counter missed a worker allocation.");
+        Check(after.ClrGcIndex > 0 && after.ClrCommitted > 0, "Missing heap commit after a collection.");
+        if (OperatingSystem.IsWindows())
+        {
+            using var process = Process.GetCurrentProcess();
+            Check(after.WorkingSet > 0 && Math.Abs(after.WorkingSet - process.WorkingSet64) < 16 * 1024 * 1024 &&
+                after.PrivateBytes > 0 && Math.Abs(after.PrivateBytes - process.PrivateMemorySize64) < 16 * 1024 * 1024 &&
+                after.AvailablePhysical > 0, "Unexpected Windows memory readings.");
+        }
+
+        if (GC.TryStartNoGCRegion(16 * 1024 * 1024))
+        {
+            try
+            {
+                int count = GC.CollectionCount(0);
+                for (int i = 0; i < 100; i++) MemorySample.Read();
+                Check(GC.CollectionCount(0) == count, "Memory sampling triggered a collection.");
+            }
+            finally { GC.EndNoGCRegion(); }
+            Console.WriteLine("PASS memory sampling preserved a CoreCLR no-GC region");
+        }
+
+        string path = FilePath("memory-empty");
+        using var writer = new CsvWriter(FilePath("empty"), memoryPath: path);
+        Check(writer.Stop() && writer.Error == null && File.ReadAllLines(path).Length == 1,
+            "Memory samples need a first Update.");
+        Console.WriteLine("PASS process and system memory, managed heap and worker allocations");
+    }
+
     private static void TestRaidTransitions()
     {
         string path = FilePath("raid-transitions");
@@ -177,21 +216,40 @@ static class Program
 
     private static void TestBatching()
     {
-        string frames = FilePath("batch"), calls = FilePath("batch-calls");
-        using var writer = new CsvWriter(frames, calls, 1000, 16384);
+        string frames = FilePath("batch"), calls = FilePath("batch-calls"), memory = FilePath("batch-memory");
+        using var writer = new CsvWriter(frames, calls, 1000, 16384, memoryPath: memory);
         writer.RecordCall(0, Ms, 16384, Ms, 16384, "A", "BeforeBaseline");
-        writer.Record(1, Second, 0, 0, true, First);
-        writer.RecordCall(Second, Ms - 1, 16383, Ms - 1, 16383, "A", "BelowBoth");
-        writer.RecordCall(Second + Ms, Ms, 0, Ms, 0, "A", "TimeOnly");
-        writer.RecordCall(Second + 3 * Ms, Ms / 2, 16384, Ms / 2, 16384, "B", "BytesOnly");
-        writer.Record(2, 2 * Second, 0, 0, true, Next);
+        long start = Stopwatch.GetTimestamp();
+        writer.Record(1, start, 0, 0, true, First);
+        writer.RecordCall(start, Ms - 1, 16383, Ms - 1, 16383, "A", "BelowBoth");
+        writer.RecordCall(start + Ms, Ms, 0, Ms, 0, "A", "TimeOnly");
+        writer.RecordCall(start + 3 * Ms, Ms / 2, 16384, Ms / 2, 16384, "B", "BytesOnly");
+        writer.Record(2, start + Second, 0, 0, true, Next);
         var clock = Stopwatch.StartNew();
         while ((!HasRow(frames) || !HasRow(calls)) && clock.ElapsedMilliseconds < 8000)
             Thread.Sleep(50);
         Check(clock.ElapsedMilliseconds is >= 4900 and < 8000, "Unexpected flush interval.");
-        writer.RecordCall(2 * Second, 2 * Ms, 32000, Ms, 100, "C", "Both");
-        writer.Record(3, 3 * Second, 0, 0, true, Next);
+        Check(HasRow(memory), "Missing memory batch during a frame stall.");
+        writer.RecordCall(start + Second, 2 * Ms, 32000, Ms, 100, "C", "Both");
+        writer.Record(3, Stopwatch.GetTimestamp(), 0, 0, true, Next);
         Check(writer.Stop() && File.ReadAllLines(frames).Length == 3, "Shutdown flush failed.");
+        var samples = new List<Dictionary<string, string>>(ReadCsv(memory));
+        Check(samples.Count >= 5, "Missing periodic or shutdown sample.");
+        double previous = 0;
+        for (int i = 0; i < samples.Count; i++)
+        {
+            var row = samples[i];
+            double elapsed = double.Parse(row["elapsed_ms"], CultureInfo.InvariantCulture);
+            Check(elapsed >= previous && (i == samples.Count - 1 || elapsed - previous is >= 900 and < 1800),
+                "Memory timestamp or sample interval.");
+            Check(long.Parse(row["clr_total_alloc_bytes"]) > 0 && long.Parse(row["clr_committed_bytes"]) > 0 &&
+                long.Parse(row["clr_gc_index"]) > 0 && row.ContainsKey("process_working_set_bytes") &&
+                row.ContainsKey("process_private_bytes") && row.ContainsKey("system_available_physical_bytes"),
+                "Memory CSV values.");
+            previous = elapsed;
+        }
+        Check(previous >= 4900, "Missing final memory sample.");
+        Console.WriteLine("PASS one-second memory sampling on the frame clock during a stalled Update");
         var details = new List<Dictionary<string, string>>(ReadCsv(calls));
         Check(details.Count == 3 && details[0]["callback"] == "TimeOnly" && details[0]["start_ms"] == "1.0000" &&
             details[1]["callback"] == "BytesOnly" && details[1]["frame"] == "1" &&

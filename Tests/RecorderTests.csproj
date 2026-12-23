@@ -9,6 +9,7 @@
         <Compile Remove="AllocationFixture/**" />
         <ProjectReference Include="AllocationFixture/AllocationFixture.csproj" />
         <Compile Include="../CsvWriter.cs" Link="CsvWriter.cs" />
+        <Compile Include="../MemorySample.cs" Link="MemorySample.cs" />
         <Compile Include="../ThreadSample.cs" Link="ThreadSample.cs" />
         <Compile Include="../PatchMeter.cs" Link="PatchMeter.cs" />
         <Compile Include="../PatchInstrumentation.cs" Link="PatchInstrumentation.cs" />

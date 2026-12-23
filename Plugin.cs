@@ -40,11 +40,12 @@ public sealed class Plugin : BasePlugin
             new ConfigDescription("Also log calls allocating at least this many .NET bytes. Restart to apply.",
                 new AcceptableValueRange<int>(1, int.MaxValue)));
         var frames = Path.Combine(directory, "frames-" + stamp);
+        var memory = Path.Combine(directory, "memory-" + stamp);
         var calls = patches.Value || managed.Value || eft.Value ? Path.Combine(directory, "callbacks-" + stamp) : null;
         var totals = managed.Value && !string.IsNullOrWhiteSpace(methods.Value) ? Path.Combine(directory, "methods-" + stamp) : null;
-        AddComponent<FrameRecorder>().StartRecording(frames, calls, totals, Log, minUs.Value, minBytes.Value,
+        AddComponent<FrameRecorder>().StartRecording(frames, memory, calls, totals, Log, minUs.Value, minBytes.Value,
             patches.Value, managed.Value, eft.Value, managed.Value ? methods.Value : string.Empty);
-        Log.LogInfo($"Recording BepInEx/HitchScope/frames-{stamp}");
+        Log.LogInfo($"Recording BepInEx/HitchScope/frames-{stamp} and memory-{stamp}");
     }
 }
 
@@ -63,7 +64,7 @@ public sealed class FrameRecorder(IntPtr pointer) : MonoBehaviour(pointer)
     private Func<long> _used = null!;
 
     [HideFromIl2Cpp]
-    internal void StartRecording(string path, string? calls, string? totals, ManualLogSource log, int minUs, int minBytes,
+    internal void StartRecording(string path, string memory, string? calls, string? totals, ManualLogSource log, int minUs, int minBytes,
         bool patches, bool managed, bool eft, string methodTargets)
     {
         _log = log;
@@ -72,7 +73,7 @@ public sealed class FrameRecorder(IntPtr pointer) : MonoBehaviour(pointer)
         _used = Probe("unity_used_bytes", () => Profiler.GetMonoUsedSizeLong(), -1L);
         _mode = Probe("unity_gc_mode", () => (int)GarbageCollector.GCMode, -1);
         _methodTargets = methodTargets;
-        _writer = new CsvWriter(path, calls, minUs, minBytes, totals);
+        _writer = new CsvWriter(path, calls, minUs, minBytes, totals, memory);
         if (calls != null)
         {
             _measurePatches = patches;
