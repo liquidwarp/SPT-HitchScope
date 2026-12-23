@@ -28,6 +28,9 @@ public sealed class Plugin : BasePlugin
             "Time main-thread Harmony callbacks and count .NET allocations. Restart to apply.");
         var managed = Config.Bind("Recording", "MeasureManagedUpdates", true,
             "Time plugin Unity messages and managed coroutine steps. Restart to apply.");
+        var methods = Config.Bind("Recording", "ManagedMethodTargets", PatchInstrumentation.DefaultTargets,
+            "Comma-separated Assembly:Namespace.Type.Method entries. Records per-frame totals for unique instance " +
+            "methods of loaded plugins. Requires MeasureManagedUpdates. Clear to disable. Restart to apply.");
         var eft = Config.Bind("Recording", "MeasureEftUpdates", true,
             "Time selected EFT world, AI and movement methods. Restart to apply.");
         var minUs = Config.Bind("Recording", "DetailMinMicroseconds", 500,
@@ -38,8 +41,9 @@ public sealed class Plugin : BasePlugin
                 new AcceptableValueRange<int>(1, int.MaxValue)));
         var frames = Path.Combine(directory, "frames-" + stamp);
         var calls = patches.Value || managed.Value || eft.Value ? Path.Combine(directory, "callbacks-" + stamp) : null;
-        AddComponent<FrameRecorder>().StartRecording(frames, calls, Log, minUs.Value, minBytes.Value,
-            patches.Value, managed.Value, eft.Value);
+        var totals = managed.Value && !string.IsNullOrWhiteSpace(methods.Value) ? Path.Combine(directory, "methods-" + stamp) : null;
+        AddComponent<FrameRecorder>().StartRecording(frames, calls, totals, Log, minUs.Value, minBytes.Value,
+            patches.Value, managed.Value, eft.Value, managed.Value ? methods.Value : string.Empty);
         Log.LogInfo($"Recording BepInEx/HitchScope/frames-{stamp}");
     }
 }
@@ -48,6 +52,7 @@ public sealed class FrameRecorder(IntPtr pointer) : MonoBehaviour(pointer)
 {
     private CsvWriter? _writer;
     private bool _scanPatches, _measurePatches, _measureManaged, _measureEft;
+    private string _methodTargets = string.Empty;
     private PatchInstrumentation? _patches;
     private ManualLogSource _log = null!;
     private long _late;
@@ -58,15 +63,16 @@ public sealed class FrameRecorder(IntPtr pointer) : MonoBehaviour(pointer)
     private Func<long> _used = null!;
 
     [HideFromIl2Cpp]
-    internal void StartRecording(string path, string? calls, ManualLogSource log, int minUs, int minBytes,
-        bool patches, bool managed, bool eft)
+    internal void StartRecording(string path, string? calls, string? totals, ManualLogSource log, int minUs, int minBytes,
+        bool patches, bool managed, bool eft, string methodTargets)
     {
         _log = log;
         _focused = Application.isFocused;
         _collections = Probe("unity_collections", () => Il2CppSystem.GC.CollectionCount(0), -1);
         _used = Probe("unity_used_bytes", () => Profiler.GetMonoUsedSizeLong(), -1L);
         _mode = Probe("unity_gc_mode", () => (int)GarbageCollector.GCMode, -1);
-        _writer = new CsvWriter(path, calls, minUs, minBytes);
+        _methodTargets = methodTargets;
+        _writer = new CsvWriter(path, calls, minUs, minBytes, totals);
         if (calls != null)
         {
             _measurePatches = patches;
@@ -112,11 +118,12 @@ public sealed class FrameRecorder(IntPtr pointer) : MonoBehaviour(pointer)
 
         if (_measurePatches) session.ScanRegistered(plugins);
         int patchCount = session.Count;
-        if (_measureManaged) session.ScanManaged(plugins, typeof(MonoBehaviour));
+        if (_measureManaged) session.ScanManaged(plugins, typeof(MonoBehaviour), _methodTargets);
         int managedCount = session.Count - patchCount;
         if (_measureEft) AttachEftTargets(session);
         _log.LogInfo($"Installed probes for {patchCount} Harmony callbacks, {managedCount} managed methods " +
-            $"and {session.Count - patchCount - managedCount} EFT methods.");
+            $"and {session.Count - patchCount - managedCount} EFT methods. " +
+            $"Tracking {session.TargetCount} managed methods in the methods CSV.");
     }
 
     [HideFromIl2Cpp]
@@ -191,5 +198,6 @@ public sealed class FrameRecorder(IntPtr pointer) : MonoBehaviour(pointer)
             _log.LogError($"Recording stopped after a write failure ({error.GetType().Name}).");
         if (writer.Dropped > 0) _log.LogWarning($"Skipped {writer.Dropped} frames while the buffer was full.");
         if (writer.DroppedCalls > 0) _log.LogWarning($"Skipped {writer.DroppedCalls} callback details while the buffer was full.");
+        if (writer.DroppedMethods > 0) _log.LogWarning($"Skipped {writer.DroppedMethods} method totals while the buffer was full.");
     }
 }

@@ -24,18 +24,26 @@ internal sealed class PatchMeter(CsvWriter writer)
         internal ModLeader AllocationLeader => new(Name, Bytes, Largest?.Name, Largest?.Calls ?? 0, Largest?.Bytes ?? 0);
     }
 
-    internal sealed class Callback(Mod mod, string name)
+    internal sealed class Callback(Mod mod, string name, bool track = false)
     {
         internal readonly Mod Mod = mod;
         internal readonly string Name = name;
+        internal readonly MethodTotals? Totals = track ? new MethodTotals() : null;
         internal long Ticks, Bytes;
         internal int Calls;
+    }
+
+    internal sealed class MethodTotals
+    {
+        internal int OuterCalls;
+        internal long InclusiveTicks, InclusiveBytes;
     }
 
     // Keep one nesting clock across all categories. A bot tick can call a mod
     // patch which can itself call another EFT target.
     private readonly Bucket[] _buckets = [new(), new(), new()];
     private long _totalTicks, _totalAllocatedBytes, _probeTicks;
+    private int _targetDepth;
 
     internal void Reserve(CallKind kind, int count) => _buckets[(int)kind].Active.EnsureCapacity(count);
 
@@ -48,6 +56,13 @@ internal sealed class PatchMeter(CsvWriter writer)
 
     internal void Begin(Callback callback, long entry, out Sample sample)
     {
+        // A GUI window delegate can run independently of its host's OnGUI.
+        // Count enclosing selected methods only, ignoring unrelated probes.
+        if (callback.Totals is { } totals)
+        {
+            if (_targetDepth == 0) totals.OuterCalls++;
+            _targetDepth++;
+        }
         sample.PriorTicks = _totalTicks;
         sample.PriorBytes = _totalAllocatedBytes;
         sample.Allocated = GC.GetAllocatedBytesForCurrentThread();
@@ -68,6 +83,12 @@ internal sealed class PatchMeter(CsvWriter writer)
         _totalAllocatedBytes += selfBytes;
         var bucket = _buckets[(int)callback.Mod.Kind];
         bucket.Accumulate(callback, selfTicks, selfBytes);
+        if (callback.Totals is { } totals)
+        {
+            _targetDepth--;
+            totals.InclusiveTicks += duration;
+            totals.InclusiveBytes += allocated;
+        }
         writer.RecordCall(sample.Start, duration, allocated, selfTicks, selfBytes, callback.Mod.Name, callback.Name,
             callback.Mod.Kind);
 
@@ -83,9 +104,9 @@ internal sealed class PatchMeter(CsvWriter writer)
     internal PatchSummary FinishFrame(out PatchSummary managed, out PatchSummary eft)
     {
         _totalTicks = _totalAllocatedBytes = _probeTicks = 0;
-        managed = _buckets[(int)CallKind.Managed].FinishFrame();
-        eft = _buckets[(int)CallKind.Eft].FinishFrame();
-        return _buckets[(int)CallKind.Patch].FinishFrame();
+        managed = _buckets[(int)CallKind.Managed].FinishFrame(writer);
+        eft = _buckets[(int)CallKind.Eft].FinishFrame(writer);
+        return _buckets[(int)CallKind.Patch].FinishFrame(writer);
     }
 
     private sealed class Bucket
@@ -103,7 +124,7 @@ internal sealed class PatchMeter(CsvWriter writer)
             if (bytes > _largest.Value) _largest = new CallbackPeak(callback.Mod.Name, callback.Name, bytes);
         }
 
-        internal PatchSummary FinishFrame()
+        internal PatchSummary FinishFrame(CsvWriter writer)
         {
             if (Active.Count == 0) return default;
             int calls = 0;
@@ -111,6 +132,12 @@ internal sealed class PatchMeter(CsvWriter writer)
             Mod? slowest = null, largest = null;
             foreach (var callback in Active)
             {
+                if (callback.Totals is { } totals)
+                {
+                    writer.RecordMethod(callback, totals);
+                    totals.OuterCalls = 0;
+                    totals.InclusiveTicks = totals.InclusiveBytes = 0;
+                }
                 calls += callback.Calls;
                 ticks += callback.Ticks;
                 bytes += callback.Bytes;

@@ -28,6 +28,7 @@ static class Program
             TestBatching();
             TestBuffers();
             PatchTests.Run();
+            MethodTests.Run();
             return 0;
         }
         catch (Exception error)

@@ -10,6 +10,10 @@ HitchScope targets SPT 5.0 (EFT 48982). The three settings under `Recording` are
 
 ## Update targets
 
+With `MeasureManagedUpdates` enabled, `Recording.ManagedMethodTargets` adds per-frame totals for selected methods. Enter a comma-separated list of `Assembly:Namespace.Type.Method` names using the simple assembly name and exact casing. Clear the setting and restart to disable these additional probes. Only loaded plugin assemblies are searched. Overloaded, generic, static, inherited and bodyless targets are skipped. Each selected Unity message still has only one probe.
+
+The defaults cover BetterBepInEx’s `MenuHost.OnGUI`, the `MenuWindow` methods `DrawWindow`, `DrawBackdrop`, `DrawPopup`, `DrawSidebar`, `DrawContent` and `DrawRow`, and `Skin.Build`. These optional names come from the 2.0.0 source. The recorder works without that plugin. An absent assembly adds no probes. If an installed version changes a method, the log identifies the skipped target. Timings use the same managed bucket and self-cost rules as ordinary Unity messages. No method arguments, window contents or setting values are recorded.
+
 At the first recorder Update, [the scanner](../PatchInstrumentation.cs) examines loaded BepInEx plugin assemblies except HitchScope. It targets declared parameterless instance methods returning void named `Update`, `FixedUpdate`, `LateUpdate` or `OnGUI` on MonoBehaviour subclasses. It also times `MoveNext()` on compiler-generated non-generic IEnumerator classes that do not implement IEnumerable. These are individual synchronous steps, excluding time suspended between yields. The scanner can also see manually advanced iterators. It skips generic types, native coroutine bodies, ordinary enumerable iterators and async task state machines.
 
 [The EFT list](../Plugin.cs) resolves declared instance methods on concrete interop types. Each uses the same SPT prefix and finalizer as managed callbacks. The selected entry points do not cover the entire engine.

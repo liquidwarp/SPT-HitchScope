@@ -5,6 +5,7 @@ Use this guide for SPT 5.0 client performance investigations. Start with the use
 ## Read the files
 
 - Pair `frames-<UTC stamp>.csv` with `callbacks-<UTC stamp>.csv` in `BepInEx/HitchScope/` by the entire suffix. Keep sessions separate. The stamp identifies the launch. The elapsed clock starts at the first recorder Update.
+- From 0.6, also look for `methods-<UTC stamp>.csv` with the same suffix. It appears only after a selected method runs during a recorded interval. Check the configured `ManagedMethodTargets`, startup count, skipped targets and `dropped_methods` before interpreting missing rows.
 - Read the header before analyzing. Older files can lack columns such as `patch_probe_ms`, `main_cpu_ms` or `managed_calls`. Treat absent measurements as unknown. Detail files before 0.5 contain only Harmony patches. Use a CSV parser that handles quoted commas and doubled quotes in callback signatures. In PowerShell, use `Import-Csv -LiteralPath` and parse numeric values with invariant culture before sorting or comparing.
 - Start with the frame file. Each row describes the interval **from Update on `frame` to the next recorder Update**. Its bounds in milliseconds are `end_ms - gap_ms` and `end_ms`. Use this elapsed time for incident timestamps. Five-second disk batches have no bearing on measurement resolution.
 - Match details by session and `frame`. One interval can have zero or many detail rows. For large files, select frames of interest first, then stream the callbacks once. Aggregate details before joining them to frame summaries so a frame's totals appear once.
@@ -44,6 +45,12 @@ Patch totals, leaders and peaks use **self cost**, excluding other measured call
 - Sum `self_ms` and `self_alloc_bytes` across detail rows. These sums cover only qualifying, retained calls. Use frame summaries for all measured calls. The file contains no parent IDs, and adjusted durations cannot reconstruct an exact call tree.
 - **Nested example.** If a 6 ms parent includes a 4 ms child, their self times are 2 and 4 ms. The combined cost is 6 ms. An inclusive sum would give 10 ms.
 - **Repeated work example.** A callback invoked 100 times at 0.04 ms and 512 bytes per call contributes 4 ms and 51,200 bytes. It can lead the frame summary with no detail rows at default thresholds.
+
+### Analyze selected managed methods
+
+- Each methods row aggregates all completed calls for one frame, assembly and method, even below both detail thresholds. Use `calls` to normalize per invocation. A single rendered frame can have several GUI events. `outer_calls` counts invocations that began outside all other selected methods. It does not identify a particular parent.
+- Sum `self_ms` and `self_alloc_bytes` across the selected methods once per frame. These are already in the managed frame totals. The callbacks file can describe the same invocations. Keep the inclusive `duration_ms` and `alloc_bytes` separate when comparing enclosing work with its children.
+- For BetterBepInEx, compare the first `Skin.Build` and later rebuilds with steady frames containing `DrawWindow`. Compare `DrawSidebar`, `DrawContent` and `DrawRow` self costs. An outer `DrawWindow` ran outside the measured host if `MenuHost.OnGUI` was also successfully instrumented. Compare nearby frames without menu draws and check how much of the main-thread allocation delta remains outside all three groups. The probes measure CLR allocations and elapsed time. They cannot identify individual allocation sites or count native arrays.
 
 ## Distinguish the two garbage collectors
 

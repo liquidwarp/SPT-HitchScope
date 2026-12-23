@@ -18,10 +18,13 @@ internal readonly record struct Counters(long Allocated, long PauseTicks, int Ge
 
 internal readonly record struct Frame(int Number, long End, long Gap, long Late, int FixedTicks,
     bool Focused, Counters Current, Counters Previous, PatchSummary Patches, int DroppedCalls,
-    ThreadSample LateThread, PatchSummary Managed, PatchSummary Eft);
+    ThreadSample LateThread, PatchSummary Managed, PatchSummary Eft, int DroppedMethods);
 
 internal readonly record struct Call(int Frame, long Start, long Duration, long Allocated,
     long SelfTicks, long SelfBytes, string Mod, string Callback, CallKind Kind);
+
+internal readonly record struct MethodRow(int Frame, string Mod, string Callback, int Calls, int OuterCalls,
+    long InclusiveTicks, long InclusiveBytes, long SelfTicks, long SelfBytes);
 
 // One producer (Unity) and one consumer (the writer). The volatile indices publish
 // completed slots. Leave one slot empty to distinguish full from empty.
@@ -59,6 +62,7 @@ internal sealed class CsvWriter : IDisposable
 {
     private readonly RingBuffer<Frame> _frames = new(4096);
     private readonly RingBuffer<Call>? _calls;
+    private readonly RingBuffer<MethodRow>? _methods;
     private readonly long _minTicks;
     private readonly int _minBytes;
     private readonly Thread _thread;
@@ -67,18 +71,31 @@ internal sealed class CsvWriter : IDisposable
     internal volatile Exception? Error;
     internal int Dropped => _frames.Dropped;
     internal int DroppedCalls => _calls?.Dropped ?? 0;
+    internal int DroppedMethods => _methods?.Dropped ?? 0;
     private int _droppedThisFrame;
+    private int _droppedMethodsThisFrame;
     private long _start, _previous;
     private int _frame;
     private Counters _last;
 
-    internal CsvWriter(string path, string? callPath = null, int minUs = 500, int minBytes = 4096)
+    internal CsvWriter(string path, string? callPath = null, int minUs = 500, int minBytes = 4096,
+        string? methodPath = null)
     {
         if (callPath != null) _calls = new RingBuffer<Call>(32768);
+        if (methodPath != null) _methods = new RingBuffer<MethodRow>(16384);
         _minTicks = (long)Math.Ceiling(minUs * (double)Stopwatch.Frequency / 1_000_000);
         _minBytes = minBytes;
-        _thread = new Thread(() => WriteFiles(path, callPath)) { Name = "HitchScope CSV", IsBackground = true };
+        _thread = new Thread(() => WriteFiles(path, callPath, methodPath)) { Name = "HitchScope CSV", IsBackground = true };
         _thread.Start();
+    }
+
+    // Snapshot before FinishFrame resets the live callback and Record advances the frame.
+    internal void RecordMethod(PatchMeter.Callback callback, PatchMeter.MethodTotals totals)
+    {
+        if (_methods == null || _previous == 0) return;
+        var row = new MethodRow(_frame, callback.Mod.Name, callback.Name, callback.Calls, totals.OuterCalls,
+            totals.InclusiveTicks, totals.InclusiveBytes, callback.Ticks, callback.Bytes);
+        if (!_methods.TryWrite(row)) _droppedMethodsThisFrame++;
     }
 
     internal void RecordCall(long start, long duration, long allocated, long selfTicks, long selfBytes,
@@ -102,13 +119,14 @@ internal sealed class CsvWriter : IDisposable
         {
             _frames.TryWrite(new Frame(_frame, now - _start, now - _previous,
                 late >= _previous ? late - _previous : -1, fixedTicks, focused, current, _last, patches, _droppedThisFrame,
-                lateThread, managed, eft));
+                lateThread, managed, eft, _droppedMethodsThisFrame));
         }
         // Advance even on overflow so the next gap never includes discarded frames.
         _previous = now;
         _frame = number;
         _last = current;
         _droppedThisFrame = 0;
+        _droppedMethodsThisFrame = 0;
     }
 
     internal bool Stop()
@@ -126,7 +144,7 @@ internal sealed class CsvWriter : IDisposable
     private static StreamWriter Open(string path) =>
         new(new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.Read));
 
-    private void WriteFiles(string path, string? callPath)
+    private void WriteFiles(string path, string? callPath, string? methodPath)
     {
         try
         {
@@ -142,21 +160,43 @@ internal sealed class CsvWriter : IDisposable
                 "longest_call_mod,longest_call_callback,longest_call_ms," +
                 "largest_call_mod,largest_call_callback,largest_call_bytes,dropped_calls,patch_probe_ms,in_raid," +
                 "main_cpu_ms,update_to_late_cpu_ms,main_cycles,update_to_late_cycles" +
-                GroupHeader("managed") + GroupHeader("eft"));
+                GroupHeader("managed") + GroupHeader("eft") + ",dropped_methods");
             file.Flush();
             details?.WriteLine("frame,start_ms,duration_ms,alloc_bytes,self_ms,self_alloc_bytes,mod,callback,kind");
             details?.Flush();
             Action<Frame> writeFrame = frame => WriteFrame(file, line, frame);
             Action<Call> writeCall = call => WriteCall(details!, line, call);
-            while (true)
+            StreamWriter? methods = null;
+            Action<MethodRow> writeMethod = row =>
             {
-                bool last = _stop.Wait(5000);
-                _frames.Drain(writeFrame);
-                file.Flush();
-                _calls?.Drain(writeCall);
-                details?.Flush();
-                if (last) break;
+                if (methods == null)
+                {
+                    methods = Open(methodPath!);
+                    methods.WriteLine("frame,mod,callback,calls,outer_calls,duration_ms,alloc_bytes,self_ms,self_alloc_bytes");
+                }
+                line.Clear();
+                line.Append(CultureInfo.InvariantCulture, $"{row.Frame},");
+                AppendName(line, row.Mod);
+                AppendName(line.Append(','), row.Callback);
+                line.Append(CultureInfo.InvariantCulture,
+                    $",{row.Calls},{row.OuterCalls},{Ms(row.InclusiveTicks):F4},{row.InclusiveBytes},{Ms(row.SelfTicks):F4},{row.SelfBytes}");
+                methods.WriteLine(line);
+            };
+            try
+            {
+                while (true)
+                {
+                    bool last = _stop.Wait(5000);
+                    _frames.Drain(writeFrame);
+                    file.Flush();
+                    _calls?.Drain(writeCall);
+                    details?.Flush();
+                    _methods?.Drain(writeMethod);
+                    methods?.Flush();
+                    if (last) break;
+                }
             }
+            finally { methods?.Dispose(); }
         }
         catch (Exception error) { Error = error; }
     }
@@ -238,6 +278,7 @@ internal sealed class CsvWriter : IDisposable
             $"{c.Thread.CyclesSince(p.Thread)},{late.CyclesSince(p.Thread)}");
         AppendGroup(line, f.Managed);
         AppendGroup(line, f.Eft);
+        line.Append(',').Append(f.DroppedMethods);
         file.WriteLine(line);
     }
 }

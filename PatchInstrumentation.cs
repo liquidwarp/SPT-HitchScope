@@ -11,6 +11,17 @@ namespace Liquidwarp.HitchScope;
 
 internal sealed class PatchInstrumentation(Action<string> warn, CsvWriter writer)
 {
+    // Optional diagnostics only. Resolve names against loaded plugins at startup.
+    internal const string DefaultTargets =
+        "BetterBepInEx:BetterBepInEx.MenuHost.OnGUI, " +
+        "BetterBepInEx:BetterBepInEx.MenuWindow.DrawWindow, " +
+        "BetterBepInEx:BetterBepInEx.MenuWindow.DrawBackdrop, " +
+        "BetterBepInEx:BetterBepInEx.MenuWindow.DrawPopup, " +
+        "BetterBepInEx:BetterBepInEx.MenuWindow.DrawSidebar, " +
+        "BetterBepInEx:BetterBepInEx.MenuWindow.DrawContent, " +
+        "BetterBepInEx:BetterBepInEx.MenuWindow.DrawRow, " +
+        "BetterBepInEx:BetterBepInEx.Skin.Build";
+
     private const BindingFlags StaticMethods = BindingFlags.Static | BindingFlags.DeclaredOnly |
         BindingFlags.Public | BindingFlags.NonPublic;
     private const BindingFlags InstanceMethods = BindingFlags.Instance | BindingFlags.DeclaredOnly |
@@ -24,6 +35,7 @@ internal sealed class PatchInstrumentation(Action<string> warn, CsvWriter writer
     private readonly Dictionary<(Assembly, CallKind), PatchMeter.Mod> _mods = new();
     internal readonly PatchMeter Meter = new(writer);
     internal int Count => _probes.Count;
+    internal int TargetCount { get; private set; }
 
     internal static PatchInstrumentation Start(Action<string> warn, CsvWriter writer, bool patches = true)
     {
@@ -103,8 +115,12 @@ internal sealed class PatchInstrumentation(Action<string> warn, CsvWriter writer
         }
     }
 
-    internal void ScanManaged(HashSet<Assembly> plugins, Type behaviour)
+    internal void ScanManaged(HashSet<Assembly> plugins, Type behaviour, string targets = "")
     {
+        // Resolve first so a selected Unity message gets one probe with totals.
+        foreach (var target in targets.Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries))
+            AttachTarget(plugins, target);
+
         foreach (var assembly in plugins)
         {
             Type?[] types;
@@ -139,6 +155,37 @@ internal sealed class PatchInstrumentation(Action<string> warn, CsvWriter writer
         }
     }
 
+    private void AttachTarget(HashSet<Assembly> plugins, string target)
+    {
+        int colon = target.IndexOf(':');
+        int dot = target.LastIndexOf('.');
+        if (colon <= 0 || dot <= colon + 1 || dot == target.Length - 1)
+        {
+            warn("Invalid ManagedMethodTargets entry. Expected Assembly:Namespace.Type.Method.");
+            return;
+        }
+
+        string assemblyName = target[..colon];
+        foreach (var assembly in plugins)
+        {
+            if (assembly.GetName().Name != assemblyName) continue;
+            try
+            {
+                var type = assembly.GetType(target[(colon + 1)..dot]);
+                var method = type?.GetMethod(target[(dot + 1)..], InstanceMethods);
+                if (type == null || method == null || method.Module.Assembly != assembly || type.IsGenericType ||
+                    method.IsGenericMethod || method.IsAbstract || method.GetMethodBody() == null)
+                {
+                    warn($"Skipped {target} (no eligible instance method).");
+                    return;
+                }
+                Attach(method, CallKind.Managed, track: true);
+            }
+            catch (Exception error) { ReportSkipped(target, error); }
+            return;
+        }
+    }
+
     internal void AttachEft(Type type, string name, params Type[] parameters)
     {
         try
@@ -153,7 +200,7 @@ internal sealed class PatchInstrumentation(Action<string> warn, CsvWriter writer
     private void ReportSkipped(string name, Exception error) =>
         warn($"Skipped {name} ({error.GetType().Name}).");
 
-    private void Attach(MethodInfo method, CallKind kind = CallKind.Patch)
+    private void Attach(MethodInfo method, CallKind kind = CallKind.Patch, bool track = false)
     {
         if (method.DeclaringType is not Type type || type == typeof(RegistrationProbe) ||
             method.IsStatic != (kind == CallKind.Patch) || method.IsGenericMethod || type.IsGenericType ||
@@ -166,11 +213,12 @@ internal sealed class PatchInstrumentation(Action<string> warn, CsvWriter writer
             if (!_mods.TryGetValue((assembly, kind), out var mod))
                 _mods.Add((assembly, kind), mod = new PatchMeter.Mod(assembly.GetName().Name!, kind));
 
-            var callback = new PatchMeter.Callback(mod, CallbackName(type, method));
+            var callback = new PatchMeter.Callback(mod, CallbackName(type, method), track);
             probe = CreateProbe(type, method, callback);
             Meter.Reserve(kind, Count + 1);
             probe.Enable();
             _probes.Add(method, probe);
+            if (track) TargetCount++;
         }
         catch (Exception error)
         {

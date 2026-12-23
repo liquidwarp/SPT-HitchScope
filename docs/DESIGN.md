@@ -23,7 +23,7 @@ The Unity thread reads both runtimes. CoreCLR allocation and collection counters
 | [Plugin.cs](../Plugin.cs) | Own the Unity callbacks, counter accessors, first-Update scan and shutdown. |
 | [PatchInstrumentation.cs](../PatchInstrumentation.cs) | Resolve eligible methods, install and remove probes, assign callback identities and restrict measurement to the Unity thread. |
 | [PatchMeter.cs](../PatchMeter.cs) | Measure nested calls and aggregate per-call, per-callback and per-assembly costs. |
-| [CsvWriter.cs](../CsvWriter.cs) | Apply the detail filter, associate rows with intervals, buffer records and format both CSVs. |
+| [CsvWriter.cs](../CsvWriter.cs) | Apply the detail filter, associate rows with intervals, buffer records and format the CSVs. |
 
 The recorder resolves names once. It stores raw identifiers until the writer escapes them. A callback's identity comes from its declaring assembly and method. Timing the callback directly keeps the ordinary game method between a prefix and postfix out of both measurements. Synchronous game calls and waits inside a callback remain part of its cost.
 
@@ -56,18 +56,23 @@ The CSV contains a value snapshot of those results. The writer can consume it af
 
 ## Bounded recording
 
-The Unity thread is the sole producer. One background thread drains two fixed arrays through [RingBuffer<T>](../CsvWriter.cs). The producer publishes a completed slot by advancing the volatile head. The consumer snapshots the head at the start of each drain and advances the tail only after consuming a slot. One unused slot distinguishes full from empty.
+The Unity thread is the sole producer. One background thread drains independent fixed arrays through [RingBuffer<T>](../CsvWriter.cs). The producer publishes a completed slot by advancing the volatile head. The consumer snapshots the head at the start of each drain and advances the tail only after consuming a slot. One unused slot distinguishes full from empty.
 
 | Stream | Usable rows | Overflow |
 | --- | ---: | --- |
 | Frame summaries | 4,095 | Skip the incoming summary, advance the baseline and count the drop for the shutdown log. |
 | Callback details | 32,767 | Skip the incoming detail, increment the interval's `dropped_calls` and preserve the callback's contribution to the summary. |
+| Selected method totals | 16,383 | Skip the incoming method row, increment the interval's `dropped_methods` and preserve frame and callback accounting. |
+
+Selected method counters are allocated during probe registration. They retain inclusive totals and the number of entries at selected-method depth zero. The meter reuses existing per-callback self totals and counts. At frame close, it publishes one value snapshot per active selected callback before resetting counters. Unlike individual call details, these rows have no duration or allocation filter. The writer creates the methods file on the first drain with data. An unfinished final frame has no method totals.
 
 The writer creates new files without overwriting an existing session, writes headers, then waits five seconds between drains. It reuses a string builder and formats numbers with invariant culture. Independent queues protect summary capacity during a detail burst. A batch can include callbacks from an interval still in progress.
 
 Normal shutdown signals the writer immediately and waits up to 1.5 seconds. A timeout produces a warning. A crash can lose buffered data. A writer error reaches the next Update, which stops recording and requests probe cleanup.
 
 ## Regression checks
+
+[Method tests](../Tests/MethodTests.cs) simulate pre-bound window delegates called inside and outside a GUI message, repeated small draws, exceptions, worker calls, absent plugins, unsupported targets and queue overflow.
 
 [Recorder tests](../Tests/Program.cs) cover interval arithmetic, missing counters, CSV quoting, queue wraparound, overflow, batch timing and shutdown. [Patch tests](../Tests/PatchTests.cs) use synthetic callbacks in two assemblies to check attribution and measure warmed-up allocations.
 
