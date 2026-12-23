@@ -1,0 +1,208 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Globalization;
+using System.IO;
+using System.Runtime.CompilerServices;
+using System.Threading;
+using Liquidwarp.HitchScope;
+using Microsoft.VisualBasic.FileIO;
+
+static class Program
+{
+    private static readonly DirectoryInfo Temp = Directory.CreateTempSubdirectory("hitchscope-");
+    private static readonly long Second = Stopwatch.Frequency;
+    private static readonly long Ms = Second / 1000;
+    private static readonly Counters First = new(2000, 30000, 2, 1, 0, 7, 2048, 1);
+    private static readonly Counters Next = new(3500, 55000, 3, 2, 1, 8, 1024, 1);
+
+    static int Main()
+    {
+        CultureInfo.CurrentCulture = new CultureInfo("fr-FR");
+        try
+        {
+            TestFrames();
+            TestRaidTransitions();
+            TestCsvNames();
+            TestBatching();
+            TestBuffers();
+            PatchTests.Run();
+            return 0;
+        }
+        catch (Exception error)
+        {
+            Console.Error.WriteLine(error);
+            return 1;
+        }
+        finally
+        {
+            foreach (var file in Temp.GetFiles("*.csv")) file.Delete();
+            Temp.Delete();
+        }
+    }
+
+    internal static string FilePath(string name) => Path.Combine(Temp.FullName, name + ".csv");
+
+    internal static void Check(bool condition, string reason)
+    {
+        if (!condition) throw new InvalidOperationException(reason);
+    }
+
+    internal static IEnumerable<Dictionary<string, string>> ReadCsv(string path)
+    {
+        using var csv = new TextFieldParser(path);
+        csv.SetDelimiters(",");
+        var names = csv.ReadFields()!;
+        while (!csv.EndOfData)
+        {
+            var fields = csv.ReadFields()!;
+            Check(fields.Length == names.Length, "Wrong CSV field count.");
+            var row = new Dictionary<string, string>();
+            for (int i = 0; i < fields.Length; i++) row.Add(names[i], fields[i]);
+            yield return row;
+        }
+    }
+
+    private static void TestFrames()
+    {
+        string path = FilePath("frames");
+        using var writer = new CsvWriter(path);
+        writer.Record(40, Second, 0, 4, true, First);
+        var summary = new PatchSummary(4, 30 * Ms, 8192, new ModLeader("A", 15 * Ms, "A.Slow", 2, 8 * Ms),
+            new ModLeader("B", 8000, "B.Alloc", 1, 8000), new CallbackPeak("C", "C.Once", 10 * Ms),
+            new CallbackPeak("B", "B.Alloc", 8000), 2 * Ms);
+        writer.Record(41, Second + 125 * Ms, Second + 31 * Ms, 6, true, Next, summary);
+        writer.Record(42, 2 * Second, 0, 0, false, Next);
+        writer.Record(43, 3 * Second, 0, 0, false, Counters.Read(-1, -1, -1));
+        GC.KeepAlive(new byte[1024 * 1024]);
+        GC.Collect();
+        writer.Record(44, 4 * Second, 0, 0, false, Counters.Read(-1, -1, -1));
+
+        long before = GC.GetAllocatedBytesForCurrentThread();
+        for (int i = 1; i <= 3000; i++)
+            writer.Record(44 + i, 4 * Second + i, 0, 0, true, Counters.Read(-1, -1, -1));
+        Check(GC.GetAllocatedBytesForCurrentThread() == before, "Frame producer allocated.");
+        Check(writer.Stop() && writer.Error == null && writer.Dropped == 0, "Frame flush failed.");
+        Check(File.ReadAllLines(path).Length == 3005, "Incomplete CSV.");
+
+        using var rows = ReadCsv(path).GetEnumerator();
+        Check(rows.MoveNext(), "No frame rows.");
+        var first = rows.Current;
+        Check(first["frame"] == "40" && first["gap_ms"] == "125.000" && first["end_ms"] == "125.000" &&
+            first["update_to_late_ms"] == "31.000" && first["fixed_ticks"] == "6" && first["focused"] == "1", "Frame timing.");
+        Check(first["clr_main_alloc_bytes"] == "1500" && first["clr_pause_ms"] == "2.500" &&
+            first["clr_gen0"] == "1" && first["clr_gen1"] == "1" && first["clr_gen2"] == "1" &&
+            first["unity_collections"] == "1" && first["unity_used_bytes"] == "1024" && first["unity_gc_mode"] == "1", "GC deltas.");
+        Check(first["top_mod_ms"] == "15.0000" && first["top_time_callback_ms"] == "8.0000" &&
+            first["longest_call_mod"] == "C" && first["largest_call_bytes"] == "8000" &&
+            first["top_alloc_callback"] == "B.Alloc" && first["patch_probe_ms"] == "2.0000", "Patch metrics.");
+        Check(rows.MoveNext() && rows.Current["update_to_late_ms"] == "-1.000" && rows.Current["focused"] == "0" &&
+            rows.Current["patch_calls"] == "0" && rows.Current["longest_call_mod"] == "", "Stale counters.");
+        Check(rows.MoveNext() && rows.MoveNext() && long.Parse(rows.Current["clr_main_alloc_bytes"]) >= 1024 * 1024 &&
+            int.Parse(rows.Current["clr_gen2"]) > 0 && rows.Current["unity_collections"] == "-1", "Real GC or missing Unity counter.");
+        Console.WriteLine("PASS frame accounting, GC, summary format and allocation-free recording");
+    }
+
+    private static void TestRaidTransitions()
+    {
+        string path = FilePath("raid-transitions");
+        using var writer = new CsvWriter(path);
+        writer.Record(1, Second, 0, 0, true, First);
+        writer.Record(2, 2 * Second, 0, 0, true, Counters.Read(0, 0, 1, inRaid: true));
+        writer.Record(3, 3 * Second, 0, 0, true, Next);
+        writer.Record(4, 4 * Second, 0, 0, true, Next);
+        Check(writer.Stop() && writer.Error == null, "Raid transition CSV flush failed.");
+        var rows = new List<Dictionary<string, string>>(ReadCsv(path));
+        Check(rows.Count == 3 && rows[0]["in_raid"] == "0" && rows[1]["in_raid"] == "1" &&
+            rows[2]["in_raid"] == "0", "Raid state must match the opening Update.");
+        Console.WriteLine("PASS raid entry and exit interval labels");
+    }
+
+    private static void TestCsvNames()
+    {
+        const string name = "Callback(\"One\", Two)";
+        string frames = FilePath("quoted"), calls = FilePath("quoted-calls");
+        using var writer = new CsvWriter(frames, calls);
+        writer.Record(1, Second, 0, 0, true, First);
+        writer.RecordCall(Second, Ms, 0, Ms, 0, "A,B", name);
+        writer.Record(2, Second + Ms, 0, 0, true, Next,
+            new PatchSummary(1, Ms, 0, new ModLeader("A,B", Ms, name, 1, Ms), default));
+        Check(writer.Stop(), "CSV flush timed out.");
+        using var frameRows = ReadCsv(frames).GetEnumerator();
+        using var callRows = ReadCsv(calls).GetEnumerator();
+        Check(frameRows.MoveNext() && frameRows.Current["top_time_mod"] == "A,B" &&
+            frameRows.Current["top_time_callback"] == name, "Escaping frame names.");
+        Check(callRows.MoveNext() && callRows.Current["mod"] == "A,B" &&
+            callRows.Current["callback"] == name, "Escaping detail names.");
+        Console.WriteLine("PASS CSV round trip for commas and quotes");
+    }
+
+    private static void TestBatching()
+    {
+        string frames = FilePath("batch"), calls = FilePath("batch-calls");
+        using var writer = new CsvWriter(frames, calls, 1000, 16384);
+        writer.RecordCall(0, Ms, 16384, Ms, 16384, "A", "BeforeBaseline");
+        writer.Record(1, Second, 0, 0, true, First);
+        writer.RecordCall(Second, Ms - 1, 16383, Ms - 1, 16383, "A", "BelowBoth");
+        writer.RecordCall(Second + Ms, Ms, 0, Ms, 0, "A", "TimeOnly");
+        writer.RecordCall(Second + 3 * Ms, Ms / 2, 16384, Ms / 2, 16384, "B", "BytesOnly");
+        writer.Record(2, 2 * Second, 0, 0, true, Next);
+        var clock = Stopwatch.StartNew();
+        while ((!HasRow(frames) || !HasRow(calls)) && clock.ElapsedMilliseconds < 8000)
+            Thread.Sleep(50);
+        Check(clock.ElapsedMilliseconds is >= 4900 and < 8000, "Unexpected flush interval.");
+        writer.RecordCall(2 * Second, 2 * Ms, 32000, Ms, 100, "C", "Both");
+        writer.Record(3, 3 * Second, 0, 0, true, Next);
+        Check(writer.Stop() && File.ReadAllLines(frames).Length == 3, "Shutdown flush failed.");
+        var details = new List<Dictionary<string, string>>(ReadCsv(calls));
+        Check(details.Count == 3 && details[0]["callback"] == "TimeOnly" && details[0]["start_ms"] == "1.0000" &&
+            details[1]["callback"] == "BytesOnly" && details[1]["frame"] == "1" &&
+            details[2]["callback"] == "Both" && details[2]["frame"] == "2" &&
+            details[2]["self_ms"] == "1.0000" && details[2]["self_alloc_bytes"] == "100", "Detail filter or frame mismatch.");
+        Console.WriteLine("PASS thresholds, five-second batching and shutdown");
+
+        static bool HasRow(string path)
+        {
+            if (!File.Exists(path)) return false;
+            using var reader = new StreamReader(File.Open(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite));
+            return reader.ReadLine() != null && reader.ReadLine() != null;
+        }
+    }
+
+    private static void TestBuffers()
+    {
+        var ring = new RingBuffer<int>(3);
+        Check(ring.TryWrite(1) && ring.TryWrite(2) && !ring.TryWrite(3), "Full buffer.");
+        var observed = new List<int>();
+        ring.Drain(observed.Add);
+        Check(ring.TryWrite(4) && ring.TryWrite(5), "Wraparound.");
+        ring.Drain(observed.Add);
+        Check(string.Join(",", observed) == "1,2,4,5" && ring.Dropped == 1, "Ring order or drops.");
+
+        string frames = FilePath("burst"), calls = FilePath("burst-calls");
+        using var writer = new CsvWriter(frames, calls);
+        writer.Record(7, Second, 0, 0, true, First);
+        writer.RecordCall(Second, Ms / 2 - 1, 4095, 0, 0, "A", "Below");
+        writer.RecordCall(Second, Ms / 2, 0, Ms / 2, 0, "A", "Duration");
+        WriteBurst(writer, 15000);
+        long before = GC.GetAllocatedBytesForCurrentThread();
+        WriteBurst(writer, 17800);
+        Check(GC.GetAllocatedBytesForCurrentThread() == before, "Detail producer allocated.");
+        writer.Record(8, Second * 2, 0, 0, true, Next);
+        writer.Record(9, Second * 3, 0, 0, true, Next);
+        Check(writer.Stop() && writer.Error == null && writer.Dropped == 0, "Independent frame buffer stalled.");
+        var rows = new List<Dictionary<string, string>>(ReadCsv(frames));
+        Check(writer.DroppedCalls == 34 && rows[0]["dropped_calls"] == "34" && rows[1]["dropped_calls"] == "0", "Drop accounting.");
+        using var details = ReadCsv(calls).GetEnumerator();
+        Check(File.ReadAllLines(calls).Length == 32768 && details.MoveNext() && details.Current["callback"] == "Duration" &&
+            details.MoveNext() && details.Current["callback"] == "Allocation", "Default thresholds or buffer contents.");
+        Console.WriteLine("PASS wraparound, overflow and allocation-free detail recording");
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static void WriteBurst(CsvWriter writer, int count)
+    {
+        for (int i = 0; i < count; i++)
+            writer.RecordCall(Second + i, 1, 4096, 1, 4096, "A", "Allocation");
+    }
+}

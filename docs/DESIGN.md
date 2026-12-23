@@ -1,0 +1,68 @@
+# HitchScope measurement design
+
+HitchScope measures SPT 5.0 client Update intervals and synchronous work inside managed Harmony callbacks. It keeps two views of the same timeline. Frame summaries preserve the totals of frequent small calls. Filtered details preserve individual expensive calls without writing every invocation to disk.
+
+[Analysis guide](../AGENTS.md) · [Harmony patch inventory](PATCHES.md)
+
+## Interval boundaries
+
+[FrameRecorder](../Plugin.cs) reads `Stopwatch.GetTimestamp()` at Update and LateUpdate. The first Update establishes the origin after the startup patch scan. Update N+1 closes interval N and supplies its ending counters. FixedUpdate increments a counter between these boundaries. LateUpdate is a point inside the interval. Neither Unity callback marks screen presentation.
+
+[CsvWriter.Record](../CsvWriter.cs) retains the opening frame number and timestamp. A completed callback takes that number until the next Update advances it. This also places physics work before Update N+1 in interval N. A rejected frame row still advances the baseline, so the next retained gap cannot absorb several missed intervals.
+
+The Unity thread reads both runtimes. CoreCLR allocation and collection counters are cumulative and become deltas when the writer formats a row. The Unity collection count also becomes a delta. Heap occupancy and GC mode remain end-of-interval snapshots. Each Unity memory accessor is tried independently at startup because a release player can expose an interop wrapper whose native call is unavailable. A failed probe supplies `-1`.
+
+## Separate discovery from measurement
+
+| Component | Responsibility |
+| --- | --- |
+| [Plugin.cs](../Plugin.cs) | Own the Unity callbacks, counter accessors, first-Update scan and shutdown. |
+| [PatchInstrumentation.cs](../PatchInstrumentation.cs) | Resolve eligible methods, install and remove probes, assign callback identities and restrict measurement to the Unity thread. |
+| [PatchMeter.cs](../PatchMeter.cs) | Measure nested calls and aggregate per-call, per-callback and per-assembly costs. |
+| [CsvWriter.cs](../CsvWriter.cs) | Apply the detail filter, associate rows with intervals, buffer records and format both CSVs. |
+
+The recorder resolves names once. It stores raw identifiers until the writer escapes them. A callback's identity comes from its declaring assembly and method. Timing the callback directly keeps the ordinary game method between a prefix and postfix out of both measurements. Synchronous game calls and waits inside a callback remain part of its cost.
+
+## Nested accounting
+
+Each invocation carries a value-type sample in Harmony's `__state`. Entry saves the current frame totals, the thread's allocated bytes, the start timestamp and the running probe time. At exit the difference in frame totals represents completed descendants, including recursive calls. This avoids allocating a separate stack for accounting.
+
+```text
+duration      = end - start - probe ticks accumulated during the call
+self ticks    = duration - increase in frame callback ticks
+allocated     = thread allocated bytes at exit - thread allocated bytes at entry
+self bytes    = allocated - increase in frame callback bytes
+```
+
+Only self costs enter the frame totals. Each child has already contributed its own self cost, so a grandchild is subtracted exactly once from its ancestor's inclusive duration. The detail filter uses inclusive duration and bytes. A slow parent can qualify through its children even when its own self cost is small.
+
+The probe counter measures work from prefix entry to the callback start timestamp and from finalizer entry through accounting and detail enqueueing. Enclosing calls subtract that measured work. The frame gap remains unchanged. Dispatch outside the hooks, timing calls and JIT decisions vary, so subtracting a fixed per-call estimate would introduce a second source of error.
+
+## Three levels of aggregation
+
+[PatchMeter.FinishFrame](../PatchMeter.cs) visits only callbacks used during the interval. Registration reserves list capacity. The first invocation adds a callback to the list, subsequent invocations update its counters, and frame completion resets the touched objects for reuse.
+
+1. Each completed call competes for the global time and allocation peaks.
+2. Each callback accumulates self time, bytes and invocation count. Its totals compete within its assembly.
+3. The frame records the leading assembly for each metric and that assembly's leading callback. Time and allocation winners are independent.
+
+The CSV contains a value snapshot of those results. The writer can consume it after the next frame has reused the counters. Adding columns should preserve the existing names and units so older sessions remain comparable.
+
+## Bounded recording
+
+The Unity thread is the sole producer. One background thread drains two fixed arrays through [RingBuffer<T>](../CsvWriter.cs). The producer publishes a completed slot by advancing the volatile head. The consumer snapshots the head at the start of each drain and advances the tail only after consuming a slot. One unused slot distinguishes full from empty.
+
+| Stream | Usable rows | Overflow |
+| --- | ---: | --- |
+| Frame summaries | 4,095 | Skip the incoming summary, advance the baseline and count the drop for the shutdown log. |
+| Callback details | 32,767 | Skip the incoming detail, increment the interval's `dropped_calls` and preserve the callback's contribution to the summary. |
+
+The writer creates new files without overwriting an existing session, writes headers, then waits five seconds between drains. It reuses a string builder and formats numbers with invariant culture. Independent queues protect summary capacity during a detail burst. A batch can include callbacks from an interval still in progress.
+
+Normal shutdown signals the writer immediately and waits up to 1.5 seconds. A timeout produces a warning. A crash can lose buffered data. A writer error reaches the next Update, which stops recording and requests probe cleanup.
+
+## Regression checks
+
+[Recorder tests](../Tests/Program.cs) cover interval arithmetic, missing counters, CSV quoting, queue wraparound, overflow, batch timing and shutdown. [Patch tests](../Tests/PatchTests.cs) use synthetic callbacks in two assemblies to check attribution and measure warmed-up allocations.
+
+The overhead benchmark compares 10,000 nested calls with probes active and again after removal. Each measurement uses 25 warm-up iterations followed by 31 timed samples. Compare median wall times, parent self time and measured probe time on the same machine. The difference depends on workload and runtime optimization. Offline tests do not establish Unity counter availability or in-raid overhead.

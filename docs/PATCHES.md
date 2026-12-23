@@ -1,0 +1,37 @@
+# Harmony patch inventory
+
+HitchScope targets SPT 5.0 (EFT 48982). With Harmony measurement enabled it has **one fixed SPT target and one dynamic target per distinct eligible callback**. It installs no direct EFT or Unity method patches. Frame-only mode installs no probes. [Client registration](../Plugin.cs) · [Probe implementation](../PatchInstrumentation.cs)
+
+## Registration
+
+| Patch | Target | Hook | Feature |
+| --- | --- | --- | --- |
+| `RegistrationProbe` | `SPTushonka.Reflection.Patching.ModulePatch.Enable()` (public, parameterless) | Prefix `BeforeEnable(ModulePatch __instance)` | Finds static methods declared on the patch class with `PatchPrefix`, `PatchPostfix` or `PatchFinalizer`. Attaches probes before Harmony compiles the target wrapper. [Source](../PatchInstrumentation.cs) |
+
+The plugin GUID `000.net.liquidwarp.hitchscope` favors early loading among independent BepInEx plugins. Early attachment matters because a wrapper can inline a small callback. Registering a probe later cannot recover calls already inlined into that wrapper.
+
+[FrameRecorder.Update](../Plugin.cs) also performs a one-time fallback scan. It gathers the assemblies of loaded BepInEx plugin instances. `ScanRegistered` reads Harmony's prefix, postfix and finalizer lists and collects candidate methods from those assemblies before adding any probes. Taking a snapshot avoids modifying the registry during enumeration. A method seen through both paths receives one probe.
+
+## Callback timing
+
+| Patch | Target | Hook | Feature |
+| --- | --- | --- | --- |
+| `CallbackProbe<T>` | The managed callback's own `MethodInfo` | Prefix `Begin(out PatchMeter.Sample __state)` | Saves timestamps, allocation baseline and running frame totals on the Unity thread. Worker calls receive an empty sample. [Source](../PatchInstrumentation.cs) |
+| `CallbackProbe<T>` | The same callback | Finalizer `End(in PatchMeter.Sample __state)` | Completes a valid sample on return or exception. Preserves the callback's return value and exception. [Accounting](../PatchMeter.cs) |
+
+Both hooks apply to each eligible prefix, postfix or finalizer. A postfix used on several game targets still has one measured method. Calls aggregate under its declaring assembly and callback name. The CSV does not identify which original game target invoked it. Overloaded static methods include parameter types in the recorded name.
+
+Each callback needs a distinct static identity. The first callback on a declaring type uses that type as the generic slot. Additional methods use `Next<T>`, `Next<Next<T>>` and so on. Only the probe class is generic. This avoids the 96 bytes per invocation observed when asking Harmony for `__originalMethod` in the SPT 5.0 offline test.
+
+## Coverage limits
+
+- `Attach` skips instance methods, generic methods, generic declaring types, abstract methods, methods without a managed body, the registration probe and previously attached methods. The generated probe classes are generic and therefore excluded from discovery.
+- The thread-local session records only calls on its owning thread. It measures the synchronous portion of an async callback. Later continuations, worker tasks, native detours and transpiler-injected instructions have no independent probes.
+- The registration prefix continues to observe supported SPT registrations on that thread after the initial scan. Later registrations that bypass this path can be missed. An installed probe count reports successful attachments, with no guarantee that every call site reaches them.
+- A call directly to an instrumented method also reaches its probe. The observer cannot distinguish such calls from Harmony dispatch.
+
+## Cleanup and verification
+
+Both probe classes derive from SPT's `ModulePatch`. HitchScope retains the instances it enables. If attachment fails partway through, it attempts to disable that probe and logs the failure. On a recording failure or component destruction during play, it clears the thread-local session and individually disables the registration and callback probes. Normal application shutdown clears the session and skips unpatching.
+
+[Patch tests](../Tests/PatchTests.cs) cover early and fallback discovery, duplicate suppression, overloads, nested callbacks, worker exclusion, exception propagation and removal of HitchScope's probes while the original mod patches keep running. See [measurement design](DESIGN.md) for the timing equations and [analysis guide](../AGENTS.md) for interpreting the CSVs.
