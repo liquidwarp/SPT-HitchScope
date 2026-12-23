@@ -1,4 +1,6 @@
 using System;
+using System.Collections;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Reflection;
@@ -22,11 +24,80 @@ static class PatchTests
         TestNesting(writer, meter);
         TestWorkerAndExceptions(meter);
         TestOverloads(writer, meter);
+        TestUpdates(session, writer);
         TestAllocations(meter);
         TestOverheadAndCleanup(session);
         Check(writer.Stop() && writer.Error == null && writer.DroppedCalls == 0, "Missing callback data.");
         TestDetails(calls);
+        TestUpdateCsv(frames, calls);
         TestWriteFailure(frames);
+        TestUpdatesOnly();
+    }
+
+    private static void TestUpdates(PatchInstrumentation session, CsvWriter writer)
+    {
+        int before = session.Count;
+        session.ScanManaged([typeof(TestComponent).Assembly], typeof(TestBehaviour));
+        session.AttachEft(typeof(TestWorld), nameof(TestWorld.Tick), typeof(float));
+        session.ScanManaged([typeof(TestComponent).Assembly], typeof(TestBehaviour));
+        Check(session.Count == before + 4, $"Unexpected update targets: {session.Count - before}.");
+        var component = new TestComponent();
+        var routine = component.Routine();
+        component.Update();
+        component.LateUpdate();
+        Check(routine.MoveNext(), "Coroutine stopped early.");
+        var patches = session.Meter.FinishFrame(out var managed, out var eft);
+        Check(patches.Calls == 1 && managed.Calls == 3 && eft.Calls == 1, "Mixed callback counts.");
+        Check(managed.Bytes >= 16384 && managed.Bytes < 18000 && eft.Bytes >= 32768 && eft.Bytes < 34000 &&
+            patches.Bytes >= 8192 && patches.Bytes < 9000, "Cross-category allocations double counted.");
+        Check(managed.ProbeTicks + eft.ProbeTicks + patches.ProbeTicks > 0 &&
+            eft.Longest.Callback == "TestWorld.Tick(System.Single)" && managed.Allocation.Callback == "TestComponent.Update()",
+            $"Unexpected category metrics: {managed}, {eft}, {patches}.");
+        writer.Record(126, Stopwatch.GetTimestamp(), 0, 0, true, default, patches, default, managed, eft);
+        var worker = new Thread(component.Update);
+        worker.Start();
+        worker.Join();
+        Check(session.Meter.FinishFrame(out managed, out eft) == default && managed == default && eft == default,
+            "Update worker leak or stale frame.");
+        Console.WriteLine("PASS Unity message and iterator discovery, explicit EFT overload and nested self costs");
+    }
+
+    private static void TestUpdateCsv(string frames, string calls)
+    {
+        var rows = new List<Dictionary<string, string>>(ReadCsv(frames));
+        var last = rows[^1];
+        Check(last["frame"] == "125" && last["managed_calls"] == "3" && last["eft_calls"] == "1" &&
+            last["patch_calls"] == "1" && last["managed_top_alloc_callback"] == "TestComponent.Update()" &&
+            last["eft_top_callback"] == "TestWorld.Tick(System.Single)", "Grouped frame CSV.");
+        var kinds = new HashSet<string>();
+        foreach (var row in ReadCsv(calls))
+            if (row["frame"] == "125") kinds.Add(row["kind"]);
+        Check(kinds.SetEquals(["managed", "eft", "patch"]), "Mixed detail CSV.");
+    }
+
+    private static void TestUpdatesOnly()
+    {
+        using var writer = new CsvWriter(FilePath("updates-only"), FilePath("updates-only-details"));
+        var session = PatchInstrumentation.Start(Console.WriteLine, writer, patches: false);
+        session.ScanManaged([typeof(TestComponent).Assembly], typeof(TestBehaviour));
+        var component = new TestComponent();
+        RunHotUpdates(component);
+        session.Meter.FinishFrame();
+        long before = GC.GetAllocatedBytesForCurrentThread();
+        RunHotUpdates(component);
+        var summary = session.Meter.FinishFrame(out var managed, out var eft);
+        long allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+        Check(summary == default && eft == default && managed.Calls == 10000 && allocated == 0,
+            $"Updates only: {managed.Calls} calls, {allocated} B allocated, {managed.Bytes} B attributed.");
+        session.Stop(quitting: false);
+        Check(!Harmony.HasAnyPatches(MyModInfo.MOD_GUID), "Update probes survived cleanup.");
+        Console.WriteLine("PASS managed updates alone, no allocations across 10,000 calls and clean shutdown");
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static void RunHotUpdates(TestComponent component)
+    {
+        for (int i = 0; i < 10000; i++) component.LateUpdate();
     }
 
     private static void TestDiscovery(PatchInstrumentation session)
@@ -180,6 +251,37 @@ static class PatchTests
         Check(new FileInfo(path).Length == length && !Harmony.HasAnyPatches(MyModInfo.MOD_GUID), "File changed or leftover probes.");
         Console.WriteLine("PASS existing capture preserved and failed session cleaned up");
     }
+}
+
+abstract class TestBehaviour;
+
+sealed class TestComponent : TestBehaviour
+{
+    private readonly TestWorld _world = new();
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    public void Update()
+    {
+        GC.KeepAlive(new byte[16384]);
+        _world.Tick(1f);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)] public void LateUpdate() { }
+    public void Update(int ignored) { }
+    public static void FixedUpdate() { }
+    public IEnumerator Routine() { yield return null; }
+    public IEnumerable Collection() { yield return null; }
+}
+
+sealed class TestWorld
+{
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    public void Tick(float delta)
+    {
+        GC.KeepAlive(new byte[32768]);
+        InnerPatch.Inner();
+    }
+
+    public void Tick(int delta) { }
 }
 
 static class Fixture

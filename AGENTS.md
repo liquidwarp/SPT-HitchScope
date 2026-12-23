@@ -5,7 +5,7 @@ Use this guide for SPT 5.0 client performance investigations. Start with the use
 ## Read the files
 
 - Pair `frames-<UTC stamp>.csv` with `callbacks-<UTC stamp>.csv` in `BepInEx/HitchScope/` by the entire suffix. Keep sessions separate. The stamp identifies the launch. The elapsed clock starts at the first recorder Update.
-- Read the header before analyzing. Older files can lack columns such as `patch_probe_ms`. Treat absent fields as unknown. Use a CSV parser that handles quoted commas and doubled quotes in callback signatures. In PowerShell, use `Import-Csv -LiteralPath` and parse numeric values with invariant culture before sorting or comparing.
+- Read the header before analyzing. Older files can lack columns such as `patch_probe_ms`, `main_cpu_ms` or `managed_calls`. Treat absent measurements as unknown. Detail files before 0.5 contain only Harmony patches. Use a CSV parser that handles quoted commas and doubled quotes in callback signatures. In PowerShell, use `Import-Csv -LiteralPath` and parse numeric values with invariant culture before sorting or comparing.
 - Start with the frame file. Each row describes the interval **from Update on `frame` to the next recorder Update**. Its bounds in milliseconds are `end_ms - gap_ms` and `end_ms`. Use this elapsed time for incident timestamps. Five-second disk batches have no bearing on measurement resolution.
 - Match details by session and `frame`. One interval can have zero or many detail rows. For large files, select frames of interest first, then stream the callbacks once. Aggregate details before joining them to frame summaries so a frame's totals appear once.
 - Check for incomplete trailing rows, gaps in frame numbers or elapsed time, and positive `dropped_calls`. The last open interval may have callbacks without a summary. Detail loss leaves the recorded summary intact. Never fill missing intervals with zeroes.
@@ -16,11 +16,16 @@ Use this guide for SPT 5.0 client performance investigations. Start with the use
 2. For each comparable stretch, report the interval count, duration, median, p95, p99 and worst `gap_ms`. State any hitch threshold and how often it was exceeded. Group consecutive slow intervals into incidents when reporting hitch counts.
 3. Look for small spikes as well as long freezes. Compare each candidate with nearby focused frames in the same phase. For example, a rise from 8.3 to 11.4 ms is a 3.1 ms increase even though it stays below 16.7 ms. Inspect neighboring frames for work that preceded the spike or followed it.
 4. Compare `update_to_late_ms` and the remainder `gap_ms - update_to_late_ms` with their usual values. Skip this split when LateUpdate is missing (`-1`). The remainder includes everything up to the next Update. Extra `fixed_ticks` may reflect physics catching up after an earlier stall.
-5. Rank recurring contributors by how often they coincide with slow intervals and how much their cost rises over comparable normal intervals. Report isolated worst cases separately. Update gaps include waits and frame limiting. They cannot establish display timing or CPU utilization.
+5. Compare `main_cpu_ms` and `main_cycles` to nearby normal intervals. Use `update_to_late_cpu_ms` and `update_to_late_cycles` for the first portion. A long gap with little extra CPU time or cycle growth suggests the thread was waiting or descheduled. Similar increases in CPU time and wall time support sustained execution. Windows charges time in coarse increments, so compare multiple intervals. A zero can reflect rounding and CPU time can exceed wall time on one row. Do not convert cycles to milliseconds. A value of -1 indicates a missing measurement.
+6. Rank recurring contributors by how often they coincide with slow intervals and how much their cost rises over comparable normal intervals. Report isolated worst cases separately. Update gaps include waits and frame limiting. They cannot establish display timing.
 
 ## Attribute time and allocations
 
-Use the frame summary first. `patch_calls` counts completed measured callbacks. A value of `-1` means measurement was disabled. A zero means no measured callback completed in that interval. A missing detail file alone cannot distinguish disabled measurement from missing data.
+Use the frame summary first. Check `patch_calls` (Harmony callbacks), `managed_calls` (plugin Unity messages and iterator steps) and `eft_calls` (selected game methods). A value of `-1` means measurement was disabled. A zero means no measured callback in that group completed in that interval. Check startup probe counts and skipped methods before drawing conclusions from zeros.
+
+For version 0.5 or later, compare the sum of `patch_ms`, `managed_ms` and `eft_ms` to the gap, and their `*_alloc_bytes` totals to main-thread CLR allocations. Each group excludes measured children across all groups. Compare `*_probe_ms` separately. CPU time, GC pauses and callback wall time overlap.
+
+For both `managed_` and `eft_`, inspect `top_mod`, `top_mod_ms`, `top_callback`, `top_callback_calls` and `top_callback_ms` for recurring work. Check `longest_callback` and `longest_ms` for single spikes. Use `top_alloc_mod`, `top_mod_alloc_bytes`, `top_alloc_callback` and `top_callback_alloc_bytes` for allocation leaders. An EFT scope can include synchronous waits or unmeasured plugin work. The following original fields refer only to Harmony callbacks.
 
 | Question | Fields and interpretation |
 | --- | --- |
@@ -34,7 +39,7 @@ Patch totals, leaders and peaks use **self cost**, excluding other measured call
 
 ### Read the callback details
 
-- Rows arrive in completion order. Sort by numeric `start_ms` for entry order. Group on both `mod` (assembly name) and the complete `callback` signature. Preserve overloads. A mod can use several assemblies.
+- Rows arrive in completion order. Sort by numeric `start_ms` for entry order. Group on `kind` (`patch`, `managed`, `eft`), `mod` (assembly name) and the complete `callback` signature. Preserve overloads. A mod can use several assemblies.
 - `duration_ms` and `alloc_bytes` include measured child calls. A row qualifies if **either** reaches its threshold. Defaults are 0.5 ms and 4,096 bytes. The CSV does not record the effective settings. Use supplied settings if known.
 - Sum `self_ms` and `self_alloc_bytes` across detail rows. These sums cover only qualifying, retained calls. Use frame summaries for all measured calls. The file contains no parent IDs, and adjusted durations cannot reconstruct an exact call tree.
 - **Nested example.** If a 6 ms parent includes a 4 ms child, their self times are 2 and 4 ms. The combined cost is 6 ms. An inclusive sum would give 10 ms.
@@ -50,6 +55,6 @@ Patch totals, leaders and peaks use **self cost**, excluding other measured call
 
 Lead with the strongest supported finding. For each important incident, give the session, elapsed time, frame range, observed gap, local baseline, measured patch contribution, relevant GC signals and data gaps. Separate observations from hypotheses. For example, if an 80 ms interval contains 2 ms of measured patches, the leading callback explains little of the gap even if it dominates those 2 ms.
 
-Attribution covers synchronous main-thread Harmony callbacks and work they invoke. Unmeasured time can include other mod code, EFT, Unity, scheduling or GPU waits. Leave it unattributed unless independent evidence identifies it. When comparing sessions, match workload and phase, normalize counts by time, and state differences in measurement coverage.
+Attribution covers synchronous main-thread work inside the [probed methods](docs/PATCHES.md). Unmeasured time can include other mod code, EFT, Unity, scheduling or GPU waits. Leave it unattributed unless independent evidence identifies it. When comparing sessions, match workload and phase, normalize counts by time, and state differences in measurement coverage.
 
 See [measurement design](docs/DESIGN.md) for the calculations and [patch inventory](docs/PATCHES.md) for coverage limits.

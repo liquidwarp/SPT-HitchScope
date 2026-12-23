@@ -26,6 +26,10 @@ public sealed class Plugin : BasePlugin
         var stamp = FormattableString.Invariant($"{DateTime.UtcNow:yyyyMMdd-HHmmss-fff}Z.csv");
         var patches = Config.Bind("Recording", "MeasureHarmonyPatches", true,
             "Time main-thread Harmony callbacks and count .NET allocations. Restart to apply.");
+        var managed = Config.Bind("Recording", "MeasureManagedUpdates", true,
+            "Time plugin Unity messages and managed coroutine steps. Restart to apply.");
+        var eft = Config.Bind("Recording", "MeasureEftUpdates", true,
+            "Time selected EFT world, AI and movement methods. Restart to apply.");
         var minUs = Config.Bind("Recording", "DetailMinMicroseconds", 500,
             new ConfigDescription("Log calls lasting at least this many microseconds. Restart to apply.",
                 new AcceptableValueRange<int>(1, int.MaxValue)));
@@ -33,8 +37,9 @@ public sealed class Plugin : BasePlugin
             new ConfigDescription("Also log calls allocating at least this many .NET bytes. Restart to apply.",
                 new AcceptableValueRange<int>(1, int.MaxValue)));
         var frames = Path.Combine(directory, "frames-" + stamp);
-        var calls = patches.Value ? Path.Combine(directory, "callbacks-" + stamp) : null;
-        AddComponent<FrameRecorder>().StartRecording(frames, calls, Log, minUs.Value, minBytes.Value);
+        var calls = patches.Value || managed.Value || eft.Value ? Path.Combine(directory, "callbacks-" + stamp) : null;
+        AddComponent<FrameRecorder>().StartRecording(frames, calls, Log, minUs.Value, minBytes.Value,
+            patches.Value, managed.Value, eft.Value);
         Log.LogInfo($"Recording BepInEx/HitchScope/frames-{stamp}");
     }
 }
@@ -42,17 +47,19 @@ public sealed class Plugin : BasePlugin
 public sealed class FrameRecorder(IntPtr pointer) : MonoBehaviour(pointer)
 {
     private CsvWriter? _writer;
-    private bool _scanPatches;
+    private bool _scanPatches, _measurePatches, _measureManaged, _measureEft;
     private PatchInstrumentation? _patches;
     private ManualLogSource _log = null!;
     private long _late;
+    private ThreadSample _lateThread;
     private int _fixedTicks;
     private bool _focused;
     private Func<int> _collections = null!, _mode = null!;
     private Func<long> _used = null!;
 
     [HideFromIl2Cpp]
-    internal void StartRecording(string path, string? calls, ManualLogSource log, int minUs, int minBytes)
+    internal void StartRecording(string path, string? calls, ManualLogSource log, int minUs, int minBytes,
+        bool patches, bool managed, bool eft)
     {
         _log = log;
         _focused = Application.isFocused;
@@ -62,7 +69,10 @@ public sealed class FrameRecorder(IntPtr pointer) : MonoBehaviour(pointer)
         _writer = new CsvWriter(path, calls, minUs, minBytes);
         if (calls != null)
         {
-            _patches = PatchInstrumentation.Start(message => _log.LogWarning(message), _writer);
+            _measurePatches = patches;
+            _measureManaged = managed;
+            _measureEft = eft;
+            _patches = PatchInstrumentation.Start(message => _log.LogWarning(message), _writer, patches);
             _scanPatches = true;
         }
     }
@@ -85,7 +95,46 @@ public sealed class FrameRecorder(IntPtr pointer) : MonoBehaviour(pointer)
 
     private void OnApplicationFocus(bool focused) => _focused = focused;
     private void FixedUpdate() => _fixedTicks++;
-    private void LateUpdate() => _late = Stopwatch.GetTimestamp();
+    private void LateUpdate()
+    {
+        if (_writer == null) return;
+        _late = Stopwatch.GetTimestamp();
+        _lateThread = ThreadSample.Read();
+    }
+
+    [HideFromIl2Cpp]
+    private void Scan(PatchInstrumentation session)
+    {
+        var plugins = new HashSet<Assembly>();
+        foreach (var plugin in IL2CPPChainloader.Instance.Plugins.Values)
+            if (plugin.Instance != null && plugin.Instance is not Plugin)
+                plugins.Add(plugin.Instance.GetType().Assembly);
+
+        if (_measurePatches) session.ScanRegistered(plugins);
+        int patchCount = session.Count;
+        if (_measureManaged) session.ScanManaged(plugins, typeof(MonoBehaviour));
+        int managedCount = session.Count - patchCount;
+        if (_measureEft) AttachEftTargets(session);
+        _log.LogInfo($"Installed probes for {patchCount} Harmony callbacks, {managedCount} managed methods " +
+            $"and {session.Count - patchCount - managedCount} EFT methods.");
+    }
+
+    [HideFromIl2Cpp]
+    private static void AttachEftTargets(PatchInstrumentation session)
+    {
+        session.AttachEft(typeof(GameWorldUnityTickListener), nameof(GameWorldUnityTickListener.Update));
+        session.AttachEft(typeof(GameWorldUnityTickListener), nameof(GameWorldUnityTickListener.FixedUpdate));
+        session.AttachEft(typeof(GameWorldUnityTickListener), nameof(GameWorldUnityTickListener.LateUpdate));
+        session.AttachEft(typeof(GameWorld), nameof(GameWorld.Update));
+        session.AttachEft(typeof(GameWorld), nameof(GameWorld.DoWorldTick), typeof(float));
+        session.AttachEft(typeof(BotsController), nameof(BotsController.UpdateByUnity));
+        session.AttachEft(typeof(BotsList), nameof(BotsList.UpdateByUnity));
+        session.AttachEft(typeof(BotOwner), nameof(BotOwner.UpdateManual));
+        session.AttachEft(typeof(BotMover), nameof(BotMover.ManualUpdate));
+        session.AttachEft(typeof(BotMover), nameof(BotMover.CalcPath), typeof(Vector3));
+        session.AttachEft(typeof(BotPathFinderCorePoints), nameof(BotPathFinderCorePoints.GoToPosition),
+            typeof(Vector3), typeof(bool), typeof(float), typeof(bool), typeof(bool), typeof(bool), typeof(bool), typeof(bool));
+    }
 
     // LocalGame and Fika's CoopGame share this base. HideoutGame uses a different player owner.
     private static bool InRaid()
@@ -108,14 +157,7 @@ public sealed class FrameRecorder(IntPtr pointer) : MonoBehaviour(pointer)
         if (_scanPatches && _patches != null)
         {
             _scanPatches = false;
-            try
-            {
-                var plugins = new HashSet<Assembly>();
-                foreach (var plugin in IL2CPPChainloader.Instance.Plugins.Values)
-                    if (plugin.Instance != null) plugins.Add(plugin.Instance.GetType().Assembly);
-                _patches.ScanRegistered(plugins);
-                _log.LogInfo($"Installed probes for {_patches.Count} Harmony callbacks.");
-            }
+            try { Scan(_patches); }
             catch (Exception error)
             {
                 _log.LogWarning($"Patch scan incomplete ({error.GetType().Name}). Continuing frame capture.");
@@ -123,10 +165,15 @@ public sealed class FrameRecorder(IntPtr pointer) : MonoBehaviour(pointer)
         }
         long now = Stopwatch.GetTimestamp();
         var counters = Counters.Read(_collections(), _used(), _mode(), InRaid());
-        var summary = _patches?.Meter.FinishFrame() ?? new PatchSummary(-1, 0, 0, default, default);
-        _writer.Record(Time.frameCount, now, _late, _fixedTicks, _focused, counters, summary);
+        PatchSummary managed = default, eft = default;
+        var summary = _patches?.Meter.FinishFrame(out managed, out eft) ?? default;
+        var disabled = new PatchSummary(-1, 0, 0, default, default);
+        _writer.Record(Time.frameCount, now, _late, _fixedTicks, _focused, counters,
+            _measurePatches ? summary : disabled, _lateThread,
+            _measureManaged ? managed : disabled, _measureEft ? eft : disabled);
         _fixedTicks = 0;
         _late = 0;
+        _lateThread = default;
     }
 
     private void OnApplicationQuit() => Stop(quitting: true);

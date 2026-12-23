@@ -1,6 +1,6 @@
 # HitchScope measurement design
 
-HitchScope measures SPT 5.0 client Update intervals and synchronous work inside managed Harmony callbacks. It keeps two views of the same timeline. Frame summaries preserve the totals of frequent small calls. Filtered details preserve individual expensive calls without writing every invocation to disk.
+HitchScope measures SPT 5.0 client Update intervals, main-thread CPU activity and synchronous work in Harmony callbacks, managed plugin updates and selected EFT methods. Frame summaries preserve the totals of frequent small calls. Filtered details preserve individual expensive calls without writing every invocation to disk.
 
 [Analysis guide](../AGENTS.md) · [Harmony patch inventory](PATCHES.md)
 
@@ -11,6 +11,10 @@ HitchScope measures SPT 5.0 client Update intervals and synchronous work inside 
 [CsvWriter.Record](../CsvWriter.cs) retains the opening frame number and timestamp. A completed callback takes that number until the next Update advances it. This also places physics work before Update N+1 in interval N. A rejected frame row still advances the baseline, so the next retained gap cannot absorb several missed intervals.
 
 The Unity thread reads both runtimes. CoreCLR allocation and collection counters are cumulative and become deltas when the writer formats a row. The Unity collection count also becomes a delta. Heap occupancy and GC mode remain end-of-interval snapshots. Each Unity memory accessor is tried independently at startup because a release player can expose an interop wrapper whose native call is unavailable. A failed probe supplies `-1`.
+
+### CPU activity
+
+[ThreadSample](../ThreadSample.cs) reads the Windows calling thread at Update and LateUpdate. The writer subtracts the opening sample from the closing and intermediate samples. `GetThreadTimes` supplies kernel plus user time in 100 ns units. Scheduling granularity can make short intervals read zero or exceed elapsed time. `QueryThreadCycleTime` supplies a separate activity counter. Compare cycles with nearby frames on the same machine. Clock frequency and scheduling can change. A failed counter, decreasing value or missing boundary yields -1. No CPU sample identifies a wait reason.
 
 ## Separate discovery from measurement
 
@@ -24,6 +28,8 @@ The Unity thread reads both runtimes. CoreCLR allocation and collection counters
 The recorder resolves names once. It stores raw identifiers until the writer escapes them. A callback's identity comes from its declaring assembly and method. Timing the callback directly keeps the ordinary game method between a prefix and postfix out of both measurements. Synchronous game calls and waits inside a callback remain part of its cost.
 
 ## Nested accounting
+
+The three groups share the same cumulative counters. Each keeps separate active methods, assembly leaders, peaks and probe overhead. For example, a managed update that spends 10 ms in a world tick, including 2 ms in a measured patch, adds 8 ms to EFT and 2 ms to patches. The managed group receives only the work outside that tick.
 
 Each invocation carries a value-type sample in Harmony's `__state`. Entry saves the current frame totals, the thread's allocated bytes, the start timestamp and the running probe time. At exit the difference in frame totals represents completed descendants, including recursive calls. This avoids allocating a separate stack for accounting.
 

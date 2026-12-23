@@ -22,6 +22,7 @@ static class Program
         try
         {
             TestFrames();
+            TestThreadSamples();
             TestRaidTransitions();
             TestCsvNames();
             TestBatching();
@@ -101,6 +102,42 @@ static class Program
         Check(rows.MoveNext() && rows.MoveNext() && long.Parse(rows.Current["clr_main_alloc_bytes"]) >= 1024 * 1024 &&
             int.Parse(rows.Current["clr_gen2"]) > 0 && rows.Current["unity_collections"] == "-1", "Real GC or missing Unity counter.");
         Console.WriteLine("PASS frame accounting, GC, summary format and allocation-free recording");
+    }
+
+    private static void TestThreadSamples()
+    {
+        string path = FilePath("cpu");
+        using var writer = new CsvWriter(path);
+        var first = First with { Thread = new ThreadSample(100000, 1000) };
+        var next = Next with { Thread = new ThreadSample(370000, 9000) };
+        writer.Record(1, Second, 0, 0, true, first);
+        writer.Record(2, Second + 117 * Ms, Second + 110 * Ms, 5, true, next,
+            lateThread: new ThreadSample(300000, 7000));
+        writer.Record(3, 2 * Second, 0, 0, true, next, lateThread: new ThreadSample(400000, 12000));
+        writer.Record(4, 3 * Second, 0, 0, true, First);
+        writer.Record(5, 4 * Second, 0, 0, true, first);
+        writer.Record(6, 5 * Second, 0, 0, true, first with { Thread = new ThreadSample(-1, 2000) });
+        Check(writer.Stop() && writer.Error == null, "CPU writer failed.");
+        var rows = new List<Dictionary<string, string>>(ReadCsv(path));
+        Check(rows[0]["main_cpu_ms"] == "27.000" && rows[0]["update_to_late_cpu_ms"] == "20.000" &&
+            rows[0]["main_cycles"] == "8000" && rows[0]["update_to_late_cycles"] == "6000", "CPU delta or units.");
+        Check(rows[1]["main_cpu_ms"] == "0.000" && rows[1]["update_to_late_cpu_ms"] == "-1.000" &&
+            rows[1]["update_to_late_cycles"] == "-1", "Stale LateUpdate CPU sample.");
+        Check(rows[2]["main_cycles"] == "-1" && rows[3]["main_cpu_ms"] == "-1.000" &&
+            rows[4]["main_cpu_ms"] == "-1.000" && rows[4]["main_cycles"] == "1000", "Missing CPU reading.");
+        if (OperatingSystem.IsWindows())
+        {
+            var start = ThreadSample.Read();
+            Thread.Sleep(100);
+            var slept = ThreadSample.Read();
+            long end = Stopwatch.GetTimestamp() + Second / 10;
+            while (Stopwatch.GetTimestamp() < end) Thread.SpinWait(100);
+            var busy = ThreadSample.Read();
+            Check(slept.CpuMsSince(start) >= 0 && busy.CpuMsSince(slept) > slept.CpuMsSince(start) &&
+                busy.CyclesSince(slept) > slept.CyclesSince(start), "Windows thread CPU counters.");
+            Console.WriteLine(FormattableString.Invariant(
+                $"PASS main CPU over 100 ms sleep {slept.CpuMsSince(start):F2} ms vs spin {busy.CpuMsSince(slept):F2} ms"));
+        }
     }
 
     private static void TestRaidTransitions()

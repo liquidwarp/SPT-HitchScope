@@ -8,19 +8,20 @@ using System.Threading;
 namespace Liquidwarp.HitchScope;
 
 internal readonly record struct Counters(long Allocated, long PauseTicks, int Gen0, int Gen1,
-    int Gen2, int UnityCollections, long UnityUsed, int UnityMode, bool InRaid = false)
+    int Gen2, int UnityCollections, long UnityUsed, int UnityMode, bool InRaid = false, ThreadSample Thread = default)
 {
     internal static Counters Read(int collections, long used, int mode, bool inRaid = false) => new(
         GC.GetAllocatedBytesForCurrentThread(), GC.GetTotalPauseDuration().Ticks,
         GC.CollectionCount(0), GC.CollectionCount(1), GC.CollectionCount(2),
-        collections, used, mode, inRaid);
+        collections, used, mode, inRaid, ThreadSample.Read());
 }
 
 internal readonly record struct Frame(int Number, long End, long Gap, long Late, int FixedTicks,
-    bool Focused, Counters Current, Counters Previous, PatchSummary Patches, int DroppedCalls);
+    bool Focused, Counters Current, Counters Previous, PatchSummary Patches, int DroppedCalls,
+    ThreadSample LateThread, PatchSummary Managed, PatchSummary Eft);
 
 internal readonly record struct Call(int Frame, long Start, long Duration, long Allocated,
-    long SelfTicks, long SelfBytes, string Mod, string Callback);
+    long SelfTicks, long SelfBytes, string Mod, string Callback, CallKind Kind);
 
 // One producer (Unity) and one consumer (the writer). The volatile indices publish
 // completed slots. Leave one slot empty to distinguish full from empty.
@@ -81,16 +82,17 @@ internal sealed class CsvWriter : IDisposable
     }
 
     internal void RecordCall(long start, long duration, long allocated, long selfTicks, long selfBytes,
-        string mod, string callback)
+        string mod, string callback, CallKind kind = CallKind.Patch)
     {
         if ((duration < _minTicks && allocated < _minBytes) || _calls == null || _previous == 0) return;
         // The current Update opened this interval. Record() closes it at the next Update.
-        var call = new Call(_frame, start - _start, duration, allocated, selfTicks, selfBytes, mod, callback);
+        var call = new Call(_frame, start - _start, duration, allocated, selfTicks, selfBytes, mod, callback, kind);
         if (!_calls.TryWrite(call)) _droppedThisFrame++;
     }
 
     internal void Record(int number, long now, long late, int fixedTicks, bool focused, in Counters current,
-        in PatchSummary patches = default)
+        in PatchSummary patches = default, ThreadSample lateThread = default,
+        in PatchSummary managed = default, in PatchSummary eft = default)
     {
         if (_previous == 0)
         {
@@ -99,7 +101,8 @@ internal sealed class CsvWriter : IDisposable
         else
         {
             _frames.TryWrite(new Frame(_frame, now - _start, now - _previous,
-                late >= _previous ? late - _previous : -1, fixedTicks, focused, current, _last, patches, _droppedThisFrame));
+                late >= _previous ? late - _previous : -1, fixedTicks, focused, current, _last, patches, _droppedThisFrame,
+                lateThread, managed, eft));
         }
         // Advance even on overflow so the next gap never includes discarded frames.
         _previous = now;
@@ -137,9 +140,11 @@ internal sealed class CsvWriter : IDisposable
                 "top_alloc_mod,top_mod_alloc_bytes,top_alloc_callback," +
                 "top_time_callback_calls,top_time_callback_ms,top_alloc_callback_calls,top_alloc_callback_bytes," +
                 "longest_call_mod,longest_call_callback,longest_call_ms," +
-                "largest_call_mod,largest_call_callback,largest_call_bytes,dropped_calls,patch_probe_ms,in_raid");
+                "largest_call_mod,largest_call_callback,largest_call_bytes,dropped_calls,patch_probe_ms,in_raid," +
+                "main_cpu_ms,update_to_late_cpu_ms,main_cycles,update_to_late_cycles" +
+                GroupHeader("managed") + GroupHeader("eft"));
             file.Flush();
-            details?.WriteLine("frame,start_ms,duration_ms,alloc_bytes,self_ms,self_alloc_bytes,mod,callback");
+            details?.WriteLine("frame,start_ms,duration_ms,alloc_bytes,self_ms,self_alloc_bytes,mod,callback,kind");
             details?.Flush();
             Action<Frame> writeFrame = frame => WriteFrame(file, line, frame);
             Action<Call> writeCall = call => WriteCall(details!, line, call);
@@ -176,7 +181,28 @@ internal sealed class CsvWriter : IDisposable
             $"{Ms(call.SelfTicks):F4},{call.SelfBytes},");
         AppendName(line, call.Mod);
         AppendName(line.Append(','), call.Callback);
+        line.Append(call.Kind switch { CallKind.Managed => ",managed", CallKind.Eft => ",eft", _ => ",patch" });
         details.WriteLine(line);
+    }
+
+    private static string GroupHeader(string k) =>
+        $",{k}_calls,{k}_ms,{k}_alloc_bytes,{k}_probe_ms,{k}_top_mod,{k}_top_mod_ms," +
+        $"{k}_top_callback,{k}_top_callback_calls,{k}_top_callback_ms,{k}_top_alloc_mod,{k}_top_mod_alloc_bytes," +
+        $"{k}_top_alloc_callback,{k}_top_callback_alloc_bytes,{k}_longest_callback,{k}_longest_ms";
+
+    private static void AppendGroup(StringBuilder line, in PatchSummary s)
+    {
+        line.Append(CultureInfo.InvariantCulture, $",{s.Calls},{Ms(s.Ticks):F4},{s.Bytes},{Ms(s.ProbeTicks):F4},");
+        AppendName(line, s.Time.Mod);
+        line.Append(CultureInfo.InvariantCulture, $",{Ms(s.Time.ModTotal):F4},");
+        AppendName(line, s.Time.Callback);
+        line.Append(CultureInfo.InvariantCulture, $",{s.Time.Calls},{Ms(s.Time.CallbackTotal):F4},");
+        AppendName(line, s.Allocation.Mod);
+        line.Append(CultureInfo.InvariantCulture, $",{s.Allocation.ModTotal},");
+        AppendName(line, s.Allocation.Callback);
+        line.Append(CultureInfo.InvariantCulture, $",{s.Allocation.CallbackTotal},");
+        AppendName(line, s.Longest.Callback);
+        line.Append(CultureInfo.InvariantCulture, $",{Ms(s.Longest.Value):F4}");
     }
 
     private static void WriteFrame(StreamWriter file, StringBuilder line, in Frame f)
@@ -206,6 +232,12 @@ internal sealed class CsvWriter : IDisposable
         AppendName(line, s.Largest.Mod);
         AppendName(line.Append(','), s.Largest.Callback);
         line.Append(CultureInfo.InvariantCulture, $",{s.Largest.Value},{f.DroppedCalls},{Ms(s.ProbeTicks):F4},{(p.InRaid ? 1 : 0)}");
+        var late = f.Late < 0 ? default : f.LateThread;
+        line.Append(CultureInfo.InvariantCulture,
+            $",{c.Thread.CpuMsSince(p.Thread):F3},{late.CpuMsSince(p.Thread):F3}," +
+            $"{c.Thread.CyclesSince(p.Thread)},{late.CyclesSince(p.Thread)}");
+        AppendGroup(line, f.Managed);
+        AppendGroup(line, f.Eft);
         file.WriteLine(line);
     }
 }

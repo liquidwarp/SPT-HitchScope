@@ -1,6 +1,29 @@
 # Harmony patch inventory
 
-HitchScope targets SPT 5.0 (EFT 48982). With Harmony measurement enabled it has **one fixed SPT target and one dynamic target per distinct eligible callback**. It installs no direct EFT or Unity method patches. Frame-only mode installs no probes. [Client registration](../Plugin.cs) · [Probe implementation](../PatchInstrumentation.cs)
+HitchScope targets SPT 5.0 (EFT 48982). The three settings under `Recording` are independent and default to enabled. Restart the client after changes. Disabling all three leaves frame and thread counters running without method probes or a callback file.
+
+| Setting | Detail kind | Coverage |
+| --- | --- | --- |
+| `MeasureHarmonyPatches` | `patch` | Eligible Harmony callbacks discovered during registration and startup |
+| `MeasureManagedUpdates` | `managed` | Plugin MonoBehaviour messages and managed coroutine steps |
+| `MeasureEftUpdates` | `eft` | Selected world, AI, movement and pathfinding calls |
+
+## Update targets
+
+At the first recorder Update, [the scanner](../PatchInstrumentation.cs) examines loaded BepInEx plugin assemblies except HitchScope. It targets declared parameterless instance methods returning void named `Update`, `FixedUpdate`, `LateUpdate` or `OnGUI` on MonoBehaviour subclasses. It also times `MoveNext()` on compiler-generated non-generic IEnumerator classes that do not implement IEnumerable. These are individual synchronous steps, excluding time suspended between yields. The scanner can also see manually advanced iterators. It skips generic types, native coroutine bodies, ordinary enumerable iterators and async task state machines.
+
+[The EFT list](../Plugin.cs) resolves declared instance methods on concrete interop types. Each uses the same SPT prefix and finalizer as managed callbacks. The selected entry points do not cover the entire engine.
+
+| Type | Methods |
+| --- | --- |
+| `EFT.GameWorldUnityTickListener` | `Update`, `FixedUpdate`, `LateUpdate` |
+| `EFT.GameWorld` | `Update`, `DoWorldTick(float)` |
+| `EFT.BotsController`, `BotsList` | `UpdateByUnity` |
+| `EFT.BotOwner` | `UpdateManual` |
+| `BotMover` | `ManualUpdate`, `CalcPath(Vector3)` |
+| `BotPathFinderCorePoints` | `GoToPosition(Vector3, bool, float, bool, bool, bool, bool, bool)` |
+
+EFT timings include time inside the detoured wrapper and synchronous descendants except separately measured work in self metrics. Native transitions can add overhead outside the probe counters. Inlined code or virtual overrides can bypass targets. Compare a run with EFT probes off if these costs matter.
 
 ## Registration
 
@@ -25,7 +48,7 @@ Each callback needs a distinct static identity. The first callback on a declarin
 
 ## Coverage limits
 
-- `Attach` skips instance methods, generic methods, generic declaring types, abstract methods, methods without a managed body, the registration probe and previously attached methods. The generated probe classes are generic and therefore excluded from discovery.
+- Harmony discovery accepts static methods. Managed and EFT discovery accept instance methods. All skip generic methods, generic declaring types, abstract methods, methods without a managed body, the registration probe and previously attached methods. The generated probe classes are generic and therefore excluded from discovery.
 - The thread-local session records only calls on its owning thread. It measures the synchronous portion of an async callback. Later continuations, worker tasks, native detours and transpiler-injected instructions have no independent probes.
 - The registration prefix continues to observe supported SPT registrations on that thread after the initial scan. Later registrations that bypass this path can be missed. An installed probe count reports successful attachments, with no guarantee that every call site reaches them.
 - A call directly to an instrumented method also reaches its probe. The observer cannot distinguish such calls from Harmony dispatch.

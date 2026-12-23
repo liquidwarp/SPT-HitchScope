@@ -4,6 +4,8 @@ using System.Diagnostics;
 
 namespace Liquidwarp.HitchScope;
 
+internal enum CallKind { Patch, Managed, Eft }
+
 internal readonly record struct ModLeader(string? Mod, long ModTotal, string? Callback, int Calls, long CallbackTotal);
 internal readonly record struct CallbackPeak(string? Mod, string? Callback, long Value);
 internal readonly record struct PatchSummary(int Calls, long Ticks, long Bytes, ModLeader Time, ModLeader Allocation,
@@ -11,9 +13,10 @@ internal readonly record struct PatchSummary(int Calls, long Ticks, long Bytes, 
 
 internal sealed class PatchMeter(CsvWriter writer)
 {
-    internal sealed class Mod(string name)
+    internal sealed class Mod(string name, CallKind kind = CallKind.Patch)
     {
         internal readonly string Name = name;
+        internal readonly CallKind Kind = kind;
         internal long Ticks, Bytes;
         internal Callback? Slowest, Largest;
 
@@ -29,11 +32,12 @@ internal sealed class PatchMeter(CsvWriter writer)
         internal int Calls;
     }
 
-    private readonly List<Callback> _activeCallbacks = new();
+    // Keep one nesting clock across all categories. A bot tick can call a mod
+    // patch which can itself call another EFT target.
+    private readonly Bucket[] _buckets = [new(), new(), new()];
     private long _totalTicks, _totalAllocatedBytes, _probeTicks;
-    private CallbackPeak _longest, _largest;
 
-    internal void Reserve(int count) => _activeCallbacks.EnsureCapacity(count);
+    internal void Reserve(CallKind kind, int count) => _buckets[(int)kind].Active.EnsureCapacity(count);
 
     // A call can contain other measured calls. Capture cumulative totals on entry so
     // the finalizer can isolate child costs without allocating a stack or a timer.
@@ -42,13 +46,14 @@ internal sealed class PatchMeter(CsvWriter writer)
         internal long Start, Allocated, PriorTicks, PriorBytes, PriorProbeTicks;
     }
 
-    internal void Begin(long entry, out Sample sample)
+    internal void Begin(Callback callback, long entry, out Sample sample)
     {
         sample.PriorTicks = _totalTicks;
         sample.PriorBytes = _totalAllocatedBytes;
         sample.Allocated = GC.GetAllocatedBytesForCurrentThread();
         sample.Start = Stopwatch.GetTimestamp();
         _probeTicks += sample.Start - entry;
+        _buckets[(int)callback.Mod.Kind].ProbeTicks += sample.Start - entry;
         sample.PriorProbeTicks = _probeTicks;
     }
 
@@ -59,58 +64,83 @@ internal sealed class PatchMeter(CsvWriter writer)
         long selfTicks = duration - (_totalTicks - sample.PriorTicks);
         long selfBytes = allocated - (_totalAllocatedBytes - sample.PriorBytes);
 
-        Accumulate(callback, selfTicks, selfBytes);
-        writer.RecordCall(sample.Start, duration, allocated, selfTicks, selfBytes, callback.Mod.Name, callback.Name);
+        _totalTicks += selfTicks;
+        _totalAllocatedBytes += selfBytes;
+        var bucket = _buckets[(int)callback.Mod.Kind];
+        bucket.Accumulate(callback, selfTicks, selfBytes);
+        writer.RecordCall(sample.Start, duration, allocated, selfTicks, selfBytes, callback.Mod.Name, callback.Name,
+            callback.Mod.Kind);
 
         // Charge the measured entry and finalizer work to the recorder. An enclosing
         // callback will exclude it from both its inclusive time and its self time.
-        _probeTicks += Stopwatch.GetTimestamp() - end;
+        long overhead = Stopwatch.GetTimestamp() - end;
+        _probeTicks += overhead;
+        bucket.ProbeTicks += overhead;
     }
 
-    private void Accumulate(Callback callback, long ticks, long bytes)
-    {
-        _totalTicks += ticks;
-        _totalAllocatedBytes += bytes;
-        if (callback.Calls++ == 0) _activeCallbacks.Add(callback);
-        callback.Ticks += ticks;
-        callback.Bytes += bytes;
-        if (ticks > _longest.Value) _longest = new CallbackPeak(callback.Mod.Name, callback.Name, ticks);
-        if (bytes > _largest.Value) _largest = new CallbackPeak(callback.Mod.Name, callback.Name, bytes);
-    }
+    internal PatchSummary FinishFrame() => FinishFrame(out _, out _);
 
-    internal PatchSummary FinishFrame()
+    internal PatchSummary FinishFrame(out PatchSummary managed, out PatchSummary eft)
     {
-        int calls = 0;
-        Mod? slowest = null, largest = null;
-        foreach (var callback in _activeCallbacks)
-        {
-            calls += callback.Calls;
-            var mod = callback.Mod;
-            mod.Ticks += callback.Ticks;
-            mod.Bytes += callback.Bytes;
-            if (mod.Ticks > (slowest?.Ticks ?? 0)) slowest = mod;
-            if (mod.Bytes > (largest?.Bytes ?? 0)) largest = mod;
-            if (callback.Ticks > (mod.Slowest?.Ticks ?? 0)) mod.Slowest = callback;
-            if (callback.Bytes > (mod.Largest?.Bytes ?? 0)) mod.Largest = callback;
-        }
-
-        var result = new PatchSummary(calls, _totalTicks, _totalAllocatedBytes,
-            slowest?.TimeLeader ?? default, largest?.AllocationLeader ?? default, _longest, _largest, _probeTicks);
-        ResetFrame();
-        return result;
-    }
-
-    private void ResetFrame()
-    {
-        foreach (var callback in _activeCallbacks)
-        {
-            callback.Calls = 0;
-            callback.Ticks = callback.Bytes = 0;
-            callback.Mod.Ticks = callback.Mod.Bytes = 0;
-            callback.Mod.Slowest = callback.Mod.Largest = null;
-        }
-        _activeCallbacks.Clear();
         _totalTicks = _totalAllocatedBytes = _probeTicks = 0;
-        _longest = _largest = default;
+        managed = _buckets[(int)CallKind.Managed].FinishFrame();
+        eft = _buckets[(int)CallKind.Eft].FinishFrame();
+        return _buckets[(int)CallKind.Patch].FinishFrame();
+    }
+
+    private sealed class Bucket
+    {
+        internal readonly List<Callback> Active = new();
+        internal long ProbeTicks;
+        private CallbackPeak _longest, _largest;
+
+        internal void Accumulate(Callback callback, long ticks, long bytes)
+        {
+            if (callback.Calls++ == 0) Active.Add(callback);
+            callback.Ticks += ticks;
+            callback.Bytes += bytes;
+            if (ticks > _longest.Value) _longest = new CallbackPeak(callback.Mod.Name, callback.Name, ticks);
+            if (bytes > _largest.Value) _largest = new CallbackPeak(callback.Mod.Name, callback.Name, bytes);
+        }
+
+        internal PatchSummary FinishFrame()
+        {
+            if (Active.Count == 0) return default;
+            int calls = 0;
+            long ticks = 0, bytes = 0;
+            Mod? slowest = null, largest = null;
+            foreach (var callback in Active)
+            {
+                calls += callback.Calls;
+                ticks += callback.Ticks;
+                bytes += callback.Bytes;
+                var mod = callback.Mod;
+                mod.Ticks += callback.Ticks;
+                mod.Bytes += callback.Bytes;
+                if (mod.Ticks > (slowest?.Ticks ?? 0)) slowest = mod;
+                if (mod.Bytes > (largest?.Bytes ?? 0)) largest = mod;
+                if (callback.Ticks > (mod.Slowest?.Ticks ?? 0)) mod.Slowest = callback;
+                if (callback.Bytes > (mod.Largest?.Bytes ?? 0)) mod.Largest = callback;
+            }
+
+            var result = new PatchSummary(calls, ticks, bytes,
+                slowest?.TimeLeader ?? default, largest?.AllocationLeader ?? default, _longest, _largest, ProbeTicks);
+            ResetFrame();
+            return result;
+        }
+
+        private void ResetFrame()
+        {
+            foreach (var callback in Active)
+            {
+                callback.Calls = 0;
+                callback.Ticks = callback.Bytes = 0;
+                callback.Mod.Ticks = callback.Mod.Bytes = 0;
+                callback.Mod.Slowest = callback.Mod.Largest = null;
+            }
+            Active.Clear();
+            ProbeTicks = 0;
+            _longest = _largest = default;
+        }
     }
 }

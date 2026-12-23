@@ -1,7 +1,9 @@
 using System;
+using System.Collections;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using HarmonyLib;
 using SPTushonka.Reflection.Patching;
 
@@ -11,21 +13,27 @@ internal sealed class PatchInstrumentation(Action<string> warn, CsvWriter writer
 {
     private const BindingFlags StaticMethods = BindingFlags.Static | BindingFlags.DeclaredOnly |
         BindingFlags.Public | BindingFlags.NonPublic;
+    private const BindingFlags InstanceMethods = BindingFlags.Instance | BindingFlags.DeclaredOnly |
+        BindingFlags.Public | BindingFlags.NonPublic;
 
     // Registration and measurement are confined to the Unity thread.
     [ThreadStatic] private static PatchInstrumentation? _current;
-    private readonly RegistrationProbe _registration = new();
+    private RegistrationProbe? _registration;
     private readonly Dictionary<MethodInfo, ModulePatch> _probes = new();
     private readonly HashSet<Type> _slots = new();
-    private readonly Dictionary<Assembly, PatchMeter.Mod> _mods = new();
+    private readonly Dictionary<(Assembly, CallKind), PatchMeter.Mod> _mods = new();
     internal readonly PatchMeter Meter = new(writer);
     internal int Count => _probes.Count;
 
-    internal static PatchInstrumentation Start(Action<string> warn, CsvWriter writer)
+    internal static PatchInstrumentation Start(Action<string> warn, CsvWriter writer, bool patches = true)
     {
         var session = new PatchInstrumentation(warn, writer);
-        try { session._registration.Enable(); }
-        catch (Exception error) { warn($"Early patch discovery unavailable ({error.GetType().Name})."); }
+        if (patches)
+        {
+            session._registration = new RegistrationProbe();
+            try { session._registration.Enable(); }
+            catch (Exception error) { warn($"Early patch discovery unavailable ({error.GetType().Name})."); }
+        }
         _current = session;
         return session;
     }
@@ -37,7 +45,7 @@ internal sealed class PatchInstrumentation(Action<string> warn, CsvWriter writer
         if (quitting) return;
 
         // A failed recording can leave hours of gameplay ahead. Remove only our own probes.
-        Disable(_registration);
+        if (_registration != null) Disable(_registration);
         foreach (var probe in _probes.Values) Disable(probe);
         _probes.Clear();
     }
@@ -95,25 +103,72 @@ internal sealed class PatchInstrumentation(Action<string> warn, CsvWriter writer
         }
     }
 
+    internal void ScanManaged(HashSet<Assembly> plugins, Type behaviour)
+    {
+        foreach (var assembly in plugins)
+        {
+            Type?[] types;
+            try { types = assembly.GetTypes(); }
+            catch (ReflectionTypeLoadException error)
+            {
+                types = error.Types;
+                warn($"Partial type discovery in {assembly.GetName().Name}.");
+            }
+            catch (Exception error) { ReportSkipped(assembly.GetName().Name!, error); continue; }
+
+            foreach (var type in types)
+            {
+                if (type == null || !type.IsClass || type.IsGenericType) continue;
+                try
+                {
+                    bool component = behaviour.IsAssignableFrom(type);
+                    // C# coroutine state machines implement IEnumerator. Exclude
+                    // IEnumerable iterators used by ordinary collection traversal.
+                    if (!component && !(type.IsDefined(typeof(CompilerGeneratedAttribute)) &&
+                        typeof(IEnumerator).IsAssignableFrom(type) && !typeof(IEnumerable).IsAssignableFrom(type))) continue;
+                    foreach (var method in type.GetMethods(InstanceMethods))
+                    {
+                        if (component ? method.Name is not ("Update" or "LateUpdate" or "FixedUpdate" or "OnGUI")
+                                      : method.Name != "MoveNext") continue;
+                        if (method.ReturnType == (component ? typeof(void) : typeof(bool)) &&
+                            method.GetParameters().Length == 0) Attach(method, CallKind.Managed);
+                    }
+                }
+                catch (Exception error) { ReportSkipped(type.FullName!, error); }
+            }
+        }
+    }
+
+    internal void AttachEft(Type type, string name, params Type[] parameters)
+    {
+        try
+        {
+            var target = type.GetMethod(name, InstanceMethods, null, parameters, null);
+            if (target == null) throw new MissingMethodException();
+            Attach(target, CallKind.Eft);
+        }
+        catch (Exception error) { ReportSkipped($"{type.FullName}.{name}", error); }
+    }
+
     private void ReportSkipped(string name, Exception error) =>
         warn($"Skipped {name} ({error.GetType().Name}).");
 
-    private void Attach(MethodInfo method)
+    private void Attach(MethodInfo method, CallKind kind = CallKind.Patch)
     {
         if (method.DeclaringType is not Type type || type == typeof(RegistrationProbe) ||
-            !method.IsStatic || method.IsGenericMethod || type.IsGenericType ||
+            method.IsStatic != (kind == CallKind.Patch) || method.IsGenericMethod || type.IsGenericType ||
             method.IsAbstract || _probes.ContainsKey(method)) return;
         ModulePatch? probe = null;
         try
         {
             if (method.GetMethodBody() == null) return;
             var assembly = method.Module.Assembly;
-            if (!_mods.TryGetValue(assembly, out var mod))
-                _mods.Add(assembly, mod = new PatchMeter.Mod(assembly.GetName().Name!));
+            if (!_mods.TryGetValue((assembly, kind), out var mod))
+                _mods.Add((assembly, kind), mod = new PatchMeter.Mod(assembly.GetName().Name!, kind));
 
             var callback = new PatchMeter.Callback(mod, CallbackName(type, method));
             probe = CreateProbe(type, method, callback);
-            Meter.Reserve(Count + 1);
+            Meter.Reserve(kind, Count + 1);
             probe.Enable();
             _probes.Add(method, probe);
         }
@@ -128,7 +183,7 @@ internal sealed class PatchInstrumentation(Action<string> warn, CsvWriter writer
     private static string CallbackName(Type type, MethodInfo method)
     {
         string name = $"{type.FullName}.{method.Name}";
-        foreach (var other in type.GetMethods(StaticMethods))
+        foreach (var other in type.GetMethods(method.IsStatic ? StaticMethods : InstanceMethods))
         {
             if (other == method || other.Name != method.Name) continue;
             var types = Array.ConvertAll(method.GetParameters(), p => p.ParameterType.ToString());
@@ -172,7 +227,7 @@ internal sealed class PatchInstrumentation(Action<string> warn, CsvWriter writer
                 __state = default;
                 return;
             }
-            session.Meter.Begin(entry, out __state);
+            session.Meter.Begin(_callback, entry, out __state);
         }
 
         [PatchFinalizer]
