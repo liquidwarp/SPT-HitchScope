@@ -24,6 +24,36 @@ On Windows, [process memory counters](https://learn.microsoft.com/en-us/windows/
 
 [`GC.GetTotalAllocatedBytes(false)`](https://learn.microsoft.com/en-us/dotnet/api/system.gc.gettotalallocatedbytes) includes all managed threads, including the recorder. The approximate counter avoids the cost of a precise read. [`GC.GetGCMemoryInfo()`](https://learn.microsoft.com/en-us/dotnet/api/system.gcmemoryinfo) supplies the GC index and committed bytes. Before the first GC, the index is zero and the writer reports `-1` for committed bytes. Sampling never requests a collection.
 
+### IL2CPP retention
+
+From 0.8, `Recording.MeasureInteropRetention` defaults to `true`. Restart after changing it. Match `retention-<UTC stamp>.csv` to the other files by the entire suffix. [RetentionProbe](../RetentionProbe.cs) uses the frame recorder’s stopwatch origin. [RetentionRecorder](../RetentionRecorder.cs) reads managed weak targets on a separate below-normal-priority thread. It never requests a collection or calls Unity.
+
+| Phase | When HitchScope records it |
+| --- | --- |
+| `startup` | First Update outside a raid, unless a more specific transition occurs on that Update |
+| `menu` | Update following main-menu profile activation |
+| `loading` | First observed local or co-op game in Running, Runned or Starting status |
+| `raid_start` | First active Update. This is a boundary marker only. |
+| `raid_end` | First Update after the active game ends, unless the menu is already activating |
+| `asset_unload` | Completion of Il2CppInterop’s managed root preparation, including during a raid |
+
+`raid` counts observed starts. Loading before the first raid has index zero. For a snapshot, `elapsed_ms` marks the request and `scan_ms` is the worker’s elapsed scan time, repeated on each row. Group by timestamp and phase. The worker checks both the active state and raid number to discard interrupted or stale requests. A `cancelled` row has no counts. The 64-entry queue skips incoming events on overflow and reports drops at shutdown. Each completed event is flushed independently. Failure of this file leaves the other streams running.
+
+| Kind | Meaning of `assembly`, `name` and `count` |
+| --- | --- |
+| `total` | All live primary and displaced pool entries observed during the scan |
+| `wrapper` | Managed wrapper assembly and type. These rows partition the total. |
+| `delegate` | Assembly and method of the managed callback inside a converted delegate reference |
+| `iterator` | Assembly and type of the managed iterator inside an interop or BepInEx enumerator |
+| `injected` | Assembly and type of other registered injected objects, including components |
+| `roots` | Read `root_count` and `prepare_ms` for this asset unload. A missing root count is -1. |
+
+**To look for a leak**, compare successive `menu` snapshots after similar raids. Filter to `kind=delegate`, sum `count` by assembly for each snapshot and inspect the growing methods. Repeat for iterators and injected components. These categories overlap wrapper counts. The assembly identifies the method or type and can be a library shared by several mods. A count measures live references, not bytes or distinct owners.
+
+`delta` compares the same kind, assembly and name with the preceding completed snapshot of **any** phase. It is blank on the baseline. A group that disappears gets a zero count and a negative delta once. For menu-to-menu growth, subtract the menu counts directly. Compare root preparation times with nearby frame gaps and GC pauses. These measures can overlap.
+
+Pool enumeration is concurrent and can include temporary objects awaiting collection. Growth that persists across natural collections warrants investigation. Confirm with a repeatable workload and a control session. Large scans use background CPU and can affect process-wide allocation counters. The pool fields, delegate and iterator layouts and root hook are specific to Il2CppInterop 1.6.26 on EFT 48982. Check the log for unavailable measurements after a runtime change.
+
 ## Separate discovery from measurement
 
 | Component | Responsibility |
@@ -79,6 +109,12 @@ The writer creates new files without overwriting an existing session, writes hea
 Normal shutdown signals the writer immediately and waits up to 1.5 seconds. A timeout produces a warning. A crash can lose buffered data. A writer error reaches the next Update, which stops recording and requests probe cleanup.
 
 ## Regression checks
+
+Run `./build.ps1 -Test` with PowerShell 7.4 or later and the .NET 10 SDK. Pass `-SPTPath` to select an SPT 5.0 installation. After the offline tests, the [local runner](../Tests/Retention/Invoke-ClientTests.ps1) copies the boot files and fresh plugin into a disposable client. It compiles the test plugin separately and runs without a player profile or a server.
+
+The [native scan test](../Tests/ClientRetentionTests.cs) drives the running recorder through a warm-up and three batches of five simulated raid transitions. Each scan must report a fresh item context in the retention CSV. Once the scan finishes, the [test helper](../Tests/Retention/Retention.cs) collects both heaps on the main thread and verifies that the managed wrapper and native owner can die. After warm-up, HitchScope's converted delegate and injected component counts and the client's managed iterator count must stay flat. The heap size is diagnostic only.
+
+[Retention tests](../Tests/RetentionTests.cs) cover method and iterator attribution, disappearing groups, cancellation, queue overflow, unavailable counts and steady active frames. In a disposable client, compare a shared static callback with fresh capturing callbacks. Confirm the creating method and count change, then disable retention and verify that frame recording continues without the retention file.
 
 [Method tests](../Tests/MethodTests.cs) simulate pre-bound window delegates called inside and outside a GUI message, repeated small draws, exceptions, worker calls, absent plugins, unsupported targets and queue overflow.
 

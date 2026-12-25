@@ -29,4 +29,7 @@ if ($LASTEXITCODE) { throw "Build failed ($LASTEXITCODE)" }
 if ($Test) {
     dotnet run --project "$PSScriptRoot\Tests\RecorderTests.csproj" -c $Configuration -p:NuGetAudit=false "-p:SPTPath=$((Resolve-Path -LiteralPath $SPTPath).Path)"
     if ($LASTEXITCODE) { throw "Recorder tests failed ($LASTEXITCODE)" }
+    & "$PSScriptRoot/Tests/Retention/Invoke-ClientTests.ps1" -SPTPath $SPTPath `
+        -ClientAssembly "$PSScriptRoot/bin/$Configuration/net10.0/Liquidwarp-HitchScope.dll" `
+        -PluginId '000.net.liquidwarp.hitchscope' -Scenario "$PSScriptRoot/Tests/ClientRetentionTests.cs"
 }

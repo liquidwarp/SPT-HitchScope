@@ -1,12 +1,19 @@
 # Harmony patch inventory
 
-HitchScope targets SPT 5.0 (EFT 48982). The three probe settings under `Recording` are independent and default to enabled. Restart the client after changes. Disabling all three leaves frame, thread and memory counters running without method probes or a callback file.
+HitchScope targets SPT 5.0 (EFT 48982). The four probe settings under `Recording` are independent and default to enabled. Restart the client after changes. Disabling all four leaves frame, thread and memory counters running without method probes or a callback file.
 
 | Setting | Detail kind | Coverage |
 | --- | --- | --- |
 | `MeasureHarmonyPatches` | `patch` | Eligible Harmony callbacks discovered during registration and startup |
 | `MeasureManagedUpdates` | `managed` | Plugin MonoBehaviour messages and managed coroutine steps |
 | `MeasureEftUpdates` | `eft` | Selected world, AI, movement and pathfinding calls |
+| `MeasureInteropRetention` | Separate retention CSV | Wrapper snapshots and asset-unload root preparation |
+
+## Retention targets
+
+[RetentionProbe](../RetentionProbe.cs) installs two independent SPT patches. The postfix on `MainMenuShowOperation.ActivatePreparedProfile()` flags the next Update for a menu snapshot. The prefix and postfix on `Il2CppInterop.Runtime.Injection.ManagedReferenceRoots.PrepareRoot()` time successful calls and read the prepared list count. This measures root preparation alone. The hook queues numbers without traversing the pool, enabling debug logging or triggering GC. These hooks are separate from callback timing and remain active when only retention recording is enabled. See [how to compare snapshots](DESIGN.md#il2cpp-retention).
+
+The [headless regression check](../Tests/ClientRetentionTests.cs) calls the loaded probe's `Update` directly with synthetic raid boundaries. It exercises the live wrapper scan and installs no extra patches. See [regression checks](DESIGN.md#regression-checks) for the test command and coverage.
 
 ## Update targets
 
@@ -59,6 +66,6 @@ Each callback needs a distinct static identity. The first callback on a declarin
 
 ## Cleanup and verification
 
-Both probe classes derive from SPT's `ModulePatch`. HitchScope retains the instances it enables. If attachment fails partway through, it attempts to disable that probe and logs the failure. On a recording failure or component destruction during play, it clears the thread-local session and individually disables the registration and callback probes. Normal application shutdown clears the session and skips unpatching.
+All probe classes derive from SPT's `ModulePatch`. HitchScope retains the instances it enables. If attachment fails partway through, it attempts to disable that probe and logs the failure. On a recording failure or component destruction during play, it clears the affected session and disables its probes. Normal application shutdown clears the sessions and skips unpatching.
 
 [Patch tests](../Tests/PatchTests.cs) cover early and fallback discovery, duplicate suppression, overloads, nested callbacks, worker exclusion, exception propagation and removal of HitchScope's probes while the original mod patches keep running. See [measurement design](DESIGN.md) for the timing equations and [analysis guide](../AGENTS.md) for interpreting the CSVs.

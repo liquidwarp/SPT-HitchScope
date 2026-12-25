@@ -33,6 +33,8 @@ public sealed class Plugin : BasePlugin
             "methods of loaded plugins. Requires MeasureManagedUpdates. Clear to disable. Restart to apply.");
         var eft = Config.Bind("Recording", "MeasureEftUpdates", true,
             "Time selected EFT world, AI and movement methods. Restart to apply.");
+        var retention = Config.Bind("Recording", "MeasureInteropRetention", true,
+            "Count live IL2CPP wrappers outside active raids and time asset-unload root preparation. Restart to apply.");
         var minUs = Config.Bind("Recording", "DetailMinMicroseconds", 500,
             new ConfigDescription("Log calls lasting at least this many microseconds. Restart to apply.",
                 new AcceptableValueRange<int>(1, int.MaxValue)));
@@ -44,7 +46,8 @@ public sealed class Plugin : BasePlugin
         var calls = patches.Value || managed.Value || eft.Value ? Path.Combine(directory, "callbacks-" + stamp) : null;
         var totals = managed.Value && !string.IsNullOrWhiteSpace(methods.Value) ? Path.Combine(directory, "methods-" + stamp) : null;
         AddComponent<FrameRecorder>().StartRecording(frames, memory, calls, totals, Log, minUs.Value, minBytes.Value,
-            patches.Value, managed.Value, eft.Value, managed.Value ? methods.Value : string.Empty);
+            patches.Value, managed.Value, eft.Value, managed.Value ? methods.Value : string.Empty,
+            retention.Value ? Path.Combine(directory, "retention-" + stamp) : null);
         Log.LogInfo($"Recording BepInEx/HitchScope/frames-{stamp} and memory-{stamp}");
     }
 }
@@ -52,6 +55,7 @@ public sealed class Plugin : BasePlugin
 public sealed class FrameRecorder(IntPtr pointer) : MonoBehaviour(pointer)
 {
     private CsvWriter? _writer;
+    private RetentionProbe? _retention;
     private bool _scanPatches, _measurePatches, _measureManaged, _measureEft;
     private string _methodTargets = string.Empty;
     private PatchInstrumentation? _patches;
@@ -65,7 +69,7 @@ public sealed class FrameRecorder(IntPtr pointer) : MonoBehaviour(pointer)
 
     [HideFromIl2Cpp]
     internal void StartRecording(string path, string memory, string? calls, string? totals, ManualLogSource log, int minUs, int minBytes,
-        bool patches, bool managed, bool eft, string methodTargets)
+        bool patches, bool managed, bool eft, string methodTargets, string? retentionPath)
     {
         _log = log;
         _focused = Application.isFocused;
@@ -74,6 +78,15 @@ public sealed class FrameRecorder(IntPtr pointer) : MonoBehaviour(pointer)
         _mode = Probe("unity_gc_mode", () => (int)GarbageCollector.GCMode, -1);
         _methodTargets = methodTargets;
         _writer = new CsvWriter(path, calls, minUs, minBytes, totals, memory);
+        if (retentionPath != null)
+        {
+            try
+            {
+                _retention = new RetentionProbe(retentionPath, message => log.LogWarning(message));
+                log.LogInfo($"Recording BepInEx/HitchScope/{Path.GetFileName(retentionPath)}");
+            }
+            catch (Exception error) { log.LogWarning($"Retention recording unavailable ({error.GetType().Name})."); }
+        }
         if (calls != null)
         {
             _measurePatches = patches;
@@ -145,11 +158,16 @@ public sealed class FrameRecorder(IntPtr pointer) : MonoBehaviour(pointer)
     }
 
     // LocalGame and Fika's CoopGame share this base. HideoutGame uses a different player owner.
-    private static bool InRaid()
+    private static bool InRaid(out bool loading)
     {
+        loading = false;
         var game = Singleton<AbstractGame>.Instance;
-        return game != null && game.Status == GameStatus.Started &&
-            game.TryCast<BaseLocalGame<EftGamePlayerOwner>>() != null;
+        if (game == null) return false;
+        var status = game.Status;
+        if (status is not (GameStatus.Running or GameStatus.Runned or GameStatus.Starting or GameStatus.Started) ||
+            game.TryCast<BaseLocalGame<EftGamePlayerOwner>>() == null) return false;
+        loading = status != GameStatus.Started;
+        return !loading;
     }
 
     private void Update()
@@ -159,6 +177,11 @@ public sealed class FrameRecorder(IntPtr pointer) : MonoBehaviour(pointer)
         {
             Stop();
             return;
+        }
+        if (_retention is { Failed: true })
+        {
+            _retention.Stop(false);
+            _retention = null;
         }
 
         // Wait until the first Update so other plugins have registered their startup patches.
@@ -172,7 +195,9 @@ public sealed class FrameRecorder(IntPtr pointer) : MonoBehaviour(pointer)
             }
         }
         long now = Stopwatch.GetTimestamp();
-        var counters = Counters.Read(_collections(), _used(), _mode(), InRaid());
+        bool inRaid = InRaid(out bool loading);
+        _retention?.Update(now, inRaid, loading);
+        var counters = Counters.Read(_collections(), _used(), _mode(), inRaid);
         PatchSummary managed = default, eft = default;
         var summary = _patches?.Meter.FinishFrame(out managed, out eft) ?? default;
         var disabled = new PatchSummary(-1, 0, 0, default, default);
@@ -192,6 +217,8 @@ public sealed class FrameRecorder(IntPtr pointer) : MonoBehaviour(pointer)
         var writer = _writer;
         _writer = null;
         if (writer == null) return;
+        _retention?.Stop(quitting);
+        _retention = null;
         _patches?.Stop(quitting);
         _patches = null;
         if (!writer.Stop()) _log.LogWarning("Timed out flushing the recording.");
