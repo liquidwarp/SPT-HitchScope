@@ -12,6 +12,8 @@ HitchScope measures SPT 5.0 client Update intervals, main-thread CPU activity an
 
 The Unity thread reads both runtimes. CoreCLR allocation and collection counters are cumulative and become deltas when the writer formats a row. The Unity collection count also becomes a delta. Heap occupancy and GC mode remain end-of-interval snapshots. Each Unity memory accessor is tried independently at startup because a release player can expose an interop wrapper whose native call is unavailable. A failed probe supplies `-1`.
 
+The last frame column, `clr_no_gc`, is 1 when CoreCLR reports `GCSettings.LatencyMode == GCLatencyMode.NoGCRegion` at the closing Update and 0 otherwise. Compare it with `unity_gc_mode` at that same instant. A region can start and end between samples. The flag identifies neither its owner nor the reason it ended.
+
 ### CPU activity
 
 [ThreadSample](../ThreadSample.cs) reads the Windows calling thread at Update and LateUpdate. The writer subtracts the opening sample from the closing and intermediate samples. `GetThreadTimes` supplies kernel plus user time in 100 ns units. Scheduling granularity can make short intervals read zero or exceed elapsed time. `QueryThreadCycleTime` supplies a separate activity counter. Compare cycles with nearby frames on the same machine. Clock frequency and scheduling can change. A failed counter, decreasing value or missing boundary yields -1. No CPU sample identifies a wait reason.
@@ -26,7 +28,7 @@ On Windows, [process memory counters](https://learn.microsoft.com/en-us/windows/
 
 ### IL2CPP retention
 
-From 0.8, `Recording.MeasureInteropRetention` defaults to `true`. Restart after changing it. Match `retention-<UTC stamp>.csv` to the other files by the entire suffix. [RetentionProbe](../RetentionProbe.cs) uses the frame recorder’s stopwatch origin. [RetentionRecorder](../RetentionRecorder.cs) reads managed weak targets on a separate below-normal-priority thread. It never requests a collection or calls Unity.
+`Recording.MeasureInteropRetention` defaults to `true`. Restart after changing it. Match `retention-<UTC stamp>.csv` to the other files by the entire suffix. [RetentionProbe](../RetentionProbe.cs) uses the frame recorder’s stopwatch origin. [RetentionRecorder](../RetentionRecorder.cs) reads managed weak targets on a separate below-normal-priority thread. It never requests a collection or calls Unity.
 
 | Phase | When HitchScope records it |
 | --- | --- |
@@ -43,18 +45,16 @@ From 0.8, `Recording.MeasureInteropRetention` defaults to `true`. Restart after 
 | --- | --- |
 | `total` | All live primary and displaced pool entries observed during the scan |
 | `wrapper` | Managed wrapper assembly and type. These rows partition the total. |
-| `delegate` | Native delegate targets observed since the hooks started and still awaiting finalization, grouped by managed callback assembly and method |
+| `delegate` | Live native targets of converted delegates, grouped by managed assembly and method. |
 | `iterator` | Assembly and type of the managed iterator inside an interop or BepInEx enumerator |
 | `injected` | Assembly and type of other registered injected objects, including components |
 | `roots` | Read `root_count` and `prepare_ms` for this asset unload. A missing root count is -1. |
 
-On Il2CppInterop 1.6.30 (`c7ec9bc`), the game can keep a callback alive after its temporary wrapper disappears. HitchScope tracks the native target address and managed method from handle assignment until finalization. It stores no callback or owner and never dereferences the address. Reusing a cached conversion adds no entry. Conversions made before the hooks started and direct native game methods are outside this measurement.
+The Interop conversion cache uses weak handles. A native subscription can still keep a callback alive after its wrapper disappears. HitchScope tracks the target address and managed method from handle assignment until finalization. It never dereferences the address or stores the callback or its owner. Cache hits add no entries. The count excludes conversions made before the hooks started and direct native game methods.
 
-**To look for a leak**, compare successive `menu` snapshots after similar raids. Filter to `kind=delegate`, sum `count` by assembly for each snapshot and inspect the growing methods. Repeat for iterators and injected components. Only `wrapper` rows sum to `total`. Delegate counts are independent of the pool. The assembly identifies the method or type and can be a library shared by several mods.
+`prepare_ms` measures `GatherRoot()`, including the CoreCLR collection it requests. Interop gathers live wrappers before Unity stops the IL2CPP world. The timing excludes the rest of the unload.
 
-`delta` compares the same kind, assembly and name with the preceding completed snapshot of **any** phase. It is blank on the baseline. A group that disappears gets a zero count and a negative delta once. For menu-to-menu growth, subtract the menu counts directly. Compare root preparation times with nearby frame gaps and GC pauses. These measures can overlap.
-
-Pool and delegate scans run concurrently with the game and can include temporary objects awaiting collection. Growth that persists across natural collections warrants investigation. Confirm with a repeatable workload and a control session. Large scans use background CPU and can affect process-wide allocation counters. Check the log for unavailable measurements after a runtime change.
+Only `wrapper` rows sum to `total`. For menu-to-menu growth, compare counts directly. `delta` uses the previous completed snapshot of any phase. See the [analysis guide](../AGENTS.md#trace-il2cpp-retention) for controls and timing comparisons.
 
 ## Separate discovery from measurement
 

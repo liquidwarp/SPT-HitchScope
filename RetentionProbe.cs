@@ -50,17 +50,20 @@ internal sealed class RetentionProbe
 
         var roots = pool.Assembly.GetType("Il2CppInterop.Runtime.Injection.ManagedReferenceRoots");
         _roots = roots?.GetField("s_Live", PrivateStatic)?.GetValue(null) as List<nint>;
-        _recorder = new RetentionRecorder(path, cache == null ? null : Live, injected);
+        var reference = pool.Assembly.GetType("Il2CppInterop.Runtime.DelegateSupport+Il2CppToMonoDelegateReference");
+        _recorder = new RetentionRecorder(path, cache == null ? null : Live, injected, reference);
         _current = this;
         Attach(new MenuProbe());
-        var prepare = roots?.GetMethod("GatherRoot", PrivateStatic, Type.EmptyTypes);
+        var prepare = roots?.GetMethod("GatherRoot", PrivateStatic, Type.EmptyTypes)
+                      ?? roots?.GetMethod("PrepareRoot", PrivateStatic, Type.EmptyTypes);
         if (prepare?.ReturnType == typeof(void))
             Attach(new RootProbe(prepare));
-        else warn("GatherRoot unavailable. Asset-unload timings disabled.");
+        else warn("Root preparation unavailable. Asset-unload timings disabled.");
         if (_roots == null) warn("Asset-unload root count unavailable.");
 
-        // Never start counting assignments unless we can also observe releases.
-        if (!Attach(new ReleaseProbe()) || !Attach(new AssignmentProbe()))
+        // Older versions keep callbacks on the wrappers. Only native-owned
+        // callbacks need handle hooks, and both ends of their lifetime must be observed.
+        if (!_recorder.DelegatesOnWrappers && (!Attach(new ReleaseProbe()) || !Attach(new AssignmentProbe())))
             warn("Converted delegate counts unavailable.");
     }
 
@@ -139,7 +142,7 @@ internal sealed class RetentionProbe
         private static void Releasing(nint ptr) => _current?._recorder.Delegates.TryRemove(ptr, out _);
     }
 
-    // GatherRoot runs before IL2CPP stops the world. Never walk the
+    // Root preparation runs before IL2CPP stops the world. Never walk the
     // pool, format messages, write files or call Unity in its hooks.
     private sealed class RootProbe(MethodInfo target) : ModulePatch(MyModInfo.MOD_GUID)
     {

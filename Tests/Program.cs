@@ -24,6 +24,7 @@ static class Program
             TestFrames();
             TestThreadSamples();
             TestMemorySamples();
+            TestDelegateSources();
             TestRaidTransitions();
             TestCsvNames();
             TestBatching();
@@ -74,7 +75,7 @@ static class Program
         var summary = new PatchSummary(4, 30 * Ms, 8192, new ModLeader("A", 15 * Ms, "A.Slow", 2, 8 * Ms),
             new ModLeader("B", 8000, "B.Alloc", 1, 8000), new CallbackPeak("C", "C.Once", 10 * Ms),
             new CallbackPeak("B", "B.Alloc", 8000), 2 * Ms);
-        writer.Record(41, Second + 125 * Ms, Second + 31 * Ms, 6, true, Next, summary);
+        writer.Record(41, Second + 125 * Ms, Second + 31 * Ms, 6, true, Next with { ClrNoGc = true }, summary);
         writer.Record(42, 2 * Second, 0, 0, false, Next);
         writer.Record(43, 3 * Second, 0, 0, false, Counters.Read(-1, -1, -1));
         GC.KeepAlive(new byte[1024 * 1024]);
@@ -95,12 +96,14 @@ static class Program
             first["update_to_late_ms"] == "31.000" && first["fixed_ticks"] == "6" && first["focused"] == "1", "Frame timing.");
         Check(first["clr_main_alloc_bytes"] == "1500" && first["clr_pause_ms"] == "2.500" &&
             first["clr_gen0"] == "1" && first["clr_gen1"] == "1" && first["clr_gen2"] == "1" &&
-            first["unity_collections"] == "1" && first["unity_used_bytes"] == "1024" && first["unity_gc_mode"] == "1", "GC deltas.");
+            first["unity_collections"] == "1" && first["unity_used_bytes"] == "1024" && first["unity_gc_mode"] == "1" &&
+            first["clr_no_gc"] == "1", "GC deltas and closing GC modes.");
         Check(first["top_mod_ms"] == "15.0000" && first["top_time_callback_ms"] == "8.0000" &&
             first["longest_call_mod"] == "C" && first["largest_call_bytes"] == "8000" &&
             first["top_alloc_callback"] == "B.Alloc" && first["patch_probe_ms"] == "2.0000", "Patch metrics.");
         Check(rows.MoveNext() && rows.Current["update_to_late_ms"] == "-1.000" && rows.Current["focused"] == "0" &&
-            rows.Current["patch_calls"] == "0" && rows.Current["longest_call_mod"] == "", "Stale counters.");
+            rows.Current["patch_calls"] == "0" && rows.Current["longest_call_mod"] == "" &&
+            rows.Current["clr_no_gc"] == "0", "Stale counters.");
         Check(rows.MoveNext() && rows.MoveNext() && long.Parse(rows.Current["clr_main_alloc_bytes"]) >= 1024 * 1024 &&
             int.Parse(rows.Current["clr_gen2"]) > 0 && rows.Current["unity_collections"] == "-1", "Real GC or missing Unity counter.");
         Console.WriteLine("PASS frame accounting, GC, summary format and allocation-free recording");
@@ -166,10 +169,12 @@ static class Program
             try
             {
                 int count = GC.CollectionCount(0);
+                Check(Counters.Read(0, 0, 1).ClrNoGc, "Missing active CoreCLR no-GC region.");
                 for (int i = 0; i < 100; i++) MemorySample.Read();
                 Check(GC.CollectionCount(0) == count, "Memory sampling triggered a collection.");
             }
             finally { GC.EndNoGCRegion(); }
+            Check(!Counters.Read(0, 0, 0).ClrNoGc, "CoreCLR no-GC state persisted after it ended.");
             Console.WriteLine("PASS memory sampling preserved a CoreCLR no-GC region");
         }
 
@@ -178,6 +183,46 @@ static class Program
         Check(writer.Stop() && writer.Error == null && File.ReadAllLines(path).Length == 1,
             "Memory samples need a first Update.");
         Console.WriteLine("PASS process and system memory, managed heap and worker allocations");
+    }
+
+    private sealed class OldReference(Delegate callback)
+    {
+        public readonly Delegate ReferencedDelegate = callback;
+    }
+
+    private static void TestDelegateSources()
+    {
+        foreach (bool legacy in new[] { true, false })
+        {
+            string path = FilePath(legacy ? "wrapper" : "handle");
+            Action callback = TestDelegateSources;
+            object reference = legacy ? new OldReference(callback) : new object();
+            using var nextScan = new ManualResetEventSlim();
+            int scans = 0;
+            IEnumerable<object> Live()
+            {
+                if (++scans == 2) nextScan.Set(); // First snapshot has been flushed.
+                yield return reference;
+            }
+
+            var recorder = new RetentionRecorder(path, Live, _ => true, reference.GetType());
+            try
+            {
+                Check(recorder.DelegatesOnWrappers == legacy, "Wrong delegate source.");
+                // The old layout must read the field even if the handle map has unrelated data.
+                recorder.Delegates[1] = legacy ? ((Action)TestFrames).Method : callback.Method;
+                recorder.Update(Second, false, false, false);
+                recorder.Update(2 * Second, false, false, true);
+                Check(nextScan.Wait(3000), "Retention worker did not finish the first scan.");
+            }
+            finally { Check(recorder.Stop() && recorder.Error == null, "Retention worker failed."); }
+            var rows = new List<Dictionary<string, string>>(ReadCsv(path));
+            var baseline = rows.FindAll(row => row["phase"] == "startup");
+            var method = baseline.Find(row => row["kind"] == "delegate");
+            Check(baseline.Count == 3 && method?["count"] == "1" && method["name"].Contains(nameof(TestDelegateSources)),
+                "Missing or double-counted callback.");
+        }
+        Console.WriteLine("PASS wrapper-owned and handle-owned delegate counts");
     }
 
     private static void TestRaidTransitions()

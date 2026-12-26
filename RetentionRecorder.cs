@@ -16,6 +16,9 @@ internal sealed class RetentionRecorder
     private readonly Thread _worker;
     private readonly Func<IEnumerable<object>>? _live;
     private readonly Func<Type, bool>? _injected;
+    private readonly Type? _delegateReference;
+    private readonly FieldInfo? _legacyDelegate;
+    internal bool DelegatesOnWrappers => _legacyDelegate != null;
     // Assignment and finalization run on different threads. The key is only an identity.
     internal readonly ConcurrentDictionary<nint, MethodInfo> Delegates = new();
     private long _start;
@@ -25,10 +28,12 @@ internal sealed class RetentionRecorder
     internal volatile Exception? Error;
     internal int Dropped => Volatile.Read(ref _dropped);
 
-    internal RetentionRecorder(string path, Func<IEnumerable<object>>? live, Func<Type, bool>? injected)
+    internal RetentionRecorder(string path, Func<IEnumerable<object>>? live, Func<Type, bool>? injected, Type? delegateReference)
     {
         _live = live;
         _injected = injected;
+        _delegateReference = delegateReference;
+        _legacyDelegate = delegateReference?.GetField("ReferencedDelegate", BindingFlags.Instance | BindingFlags.Public);
         _worker = new Thread(() => Write(path))
         {
             IsBackground = true, Name = "HitchScope retention", Priority = ThreadPriority.BelowNormal
@@ -149,7 +154,7 @@ internal sealed class RetentionRecorder
             if (!fields.TryGetValue(type, out var field))
             {
                 const BindingFlags flags = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
-                field = type.FullName switch
+                field = type == _delegateReference ? _legacyDelegate : type.FullName switch
                 {
                     "Il2CppInterop.Runtime.ManagedEnumerator" or
                     "BepInEx.Unity.IL2CPP.Utils.Collections.Il2CppManagedEnumerator" => type.GetField("enumerator", flags),
@@ -157,17 +162,26 @@ internal sealed class RetentionRecorder
                 };
                 fields.Add(type, field);
             }
-            if (field?.GetValue(wrapper) is { } value)
+            var value = field?.GetValue(wrapper);
+            if (value is Delegate callback)
+            {
+                var method = callback.Method;
+                methods[method] = methods.GetValueOrDefault(method) + 1;
+            }
+            else if (value != null)
             {
                 var iterator = value.GetType();
                 iterators[iterator] = iterators.GetValueOrDefault(iterator) + 1;
             }
         }
 
-        foreach (var pair in Delegates)
+        if (!DelegatesOnWrappers)
         {
-            if (Cancelled(raid)) return null;
-            methods[pair.Value] = methods.GetValueOrDefault(pair.Value) + 1;
+            foreach (var pair in Delegates)
+            {
+                if (Cancelled(raid)) return null;
+                methods[pair.Value] = methods.GetValueOrDefault(pair.Value) + 1;
+            }
         }
 
         var counts = new Dictionary<Group, int> { [new("total", "", "")] = total };
@@ -181,8 +195,7 @@ internal sealed class RetentionRecorder
             if (Cancelled(raid)) return null;
             var name = type.FullName ?? type.Name;
             Add("wrapper", type.Assembly, name, count);
-            if (fields[type] == null && name != "Il2CppInterop.Runtime.DelegateSupport+Il2CppToMonoDelegateReference" &&
-                _injected?.Invoke(type) == true)
+            if (fields[type] == null && type != _delegateReference && _injected?.Invoke(type) == true)
                 Add("injected", type.Assembly, name, count);
         }
         foreach (var (method, count) in methods)

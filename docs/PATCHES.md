@@ -11,7 +11,7 @@ HitchScope targets SPT 5.0 (EFT 48982). The four probe settings under `Recording
 
 ## Retention targets
 
-[RetentionProbe](../RetentionProbe.cs) uses four SPT patches on Il2CppInterop 1.6.30 (`c7ec9bc`). These hooks remain active when only retention recording is enabled. See [how to compare snapshots](DESIGN.md#il2cpp-retention).
+[RetentionProbe](../RetentionProbe.cs) installs four hooks when `MeasureInteropRetention` is enabled, independently of callback timing. It checks root and delegate support separately at startup. Check the log for skipped probes before interpreting [snapshot counts](DESIGN.md#il2cpp-retention).
 
 | Target | Hook | Measurement |
 | --- | --- | --- |

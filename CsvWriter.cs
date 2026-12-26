@@ -2,18 +2,20 @@ using System;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
+using System.Runtime;
 using System.Text;
 using System.Threading;
 
 namespace Liquidwarp.HitchScope;
 
 internal readonly record struct Counters(long Allocated, long PauseTicks, int Gen0, int Gen1,
-    int Gen2, int UnityCollections, long UnityUsed, int UnityMode, bool InRaid = false, ThreadSample Thread = default)
+    int Gen2, int UnityCollections, long UnityUsed, int UnityMode, bool InRaid = false, ThreadSample Thread = default,
+    bool ClrNoGc = false)
 {
     internal static Counters Read(int collections, long used, int mode, bool inRaid = false) => new(
         GC.GetAllocatedBytesForCurrentThread(), GC.GetTotalPauseDuration().Ticks,
         GC.CollectionCount(0), GC.CollectionCount(1), GC.CollectionCount(2),
-        collections, used, mode, inRaid, ThreadSample.Read());
+        collections, used, mode, inRaid, ThreadSample.Read(), GCSettings.LatencyMode == GCLatencyMode.NoGCRegion);
 }
 
 internal readonly record struct Frame(int Number, long End, long Gap, long Late, int FixedTicks,
@@ -161,7 +163,7 @@ internal sealed class CsvWriter : IDisposable
                 "longest_call_mod,longest_call_callback,longest_call_ms," +
                 "largest_call_mod,largest_call_callback,largest_call_bytes,dropped_calls,patch_probe_ms,in_raid," +
                 "main_cpu_ms,update_to_late_cpu_ms,main_cycles,update_to_late_cycles" +
-                GroupHeader("managed") + GroupHeader("eft") + ",dropped_methods");
+                GroupHeader("managed") + GroupHeader("eft") + ",dropped_methods,clr_no_gc");
             file.Flush();
             details?.WriteLine("frame,start_ms,duration_ms,alloc_bytes,self_ms,self_alloc_bytes,mod,callback,kind");
             details?.Flush();
@@ -307,7 +309,7 @@ internal sealed class CsvWriter : IDisposable
             $"{c.Thread.CyclesSince(p.Thread)},{late.CyclesSince(p.Thread)}");
         AppendGroup(line, f.Managed);
         AppendGroup(line, f.Eft);
-        line.Append(',').Append(f.DroppedMethods);
+        line.Append(',').Append(f.DroppedMethods).Append(c.ClrNoGc ? ",1" : ",0");
         file.WriteLine(line);
     }
 }
