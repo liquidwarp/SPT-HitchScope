@@ -10,7 +10,7 @@
         <ModName>HitchScope</ModName>
         <!-- BepInEx orders independent plugins by GUID. Register before other mods compile their callbacks. -->
         <ModGuidPrefix>000.net.liquidwarp</ModGuidPrefix>
-        <Version>0.8.0</Version>
+        <Version>0.9.0</Version>
         <ClientSPTVersion>~5.0</ClientSPTVersion>
         <Product>$(ModName)</Product>
         <RootNamespace>$(Authors).$(MSBuildProjectName)</RootNamespace>
