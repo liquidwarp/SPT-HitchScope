@@ -43,16 +43,18 @@ From 0.8, `Recording.MeasureInteropRetention` defaults to `true`. Restart after 
 | --- | --- |
 | `total` | All live primary and displaced pool entries observed during the scan |
 | `wrapper` | Managed wrapper assembly and type. These rows partition the total. |
-| `delegate` | Assembly and method of the managed callback inside a converted delegate reference |
+| `delegate` | Native delegate targets observed since the hooks started and still awaiting finalization, grouped by managed callback assembly and method |
 | `iterator` | Assembly and type of the managed iterator inside an interop or BepInEx enumerator |
 | `injected` | Assembly and type of other registered injected objects, including components |
 | `roots` | Read `root_count` and `prepare_ms` for this asset unload. A missing root count is -1. |
 
-**To look for a leak**, compare successive `menu` snapshots after similar raids. Filter to `kind=delegate`, sum `count` by assembly for each snapshot and inspect the growing methods. Repeat for iterators and injected components. These categories overlap wrapper counts. The assembly identifies the method or type and can be a library shared by several mods. A count measures live references, not bytes or distinct owners.
+On Il2CppInterop 1.6.30 (`c7ec9bc`), the game can keep a callback alive after its temporary wrapper disappears. HitchScope tracks the native target address and managed method from handle assignment until finalization. It stores no callback or owner and never dereferences the address. Reusing a cached conversion adds no entry. Conversions made before the hooks started and direct native game methods are outside this measurement.
+
+**To look for a leak**, compare successive `menu` snapshots after similar raids. Filter to `kind=delegate`, sum `count` by assembly for each snapshot and inspect the growing methods. Repeat for iterators and injected components. Only `wrapper` rows sum to `total`. Delegate counts are independent of the pool. The assembly identifies the method or type and can be a library shared by several mods.
 
 `delta` compares the same kind, assembly and name with the preceding completed snapshot of **any** phase. It is blank on the baseline. A group that disappears gets a zero count and a negative delta once. For menu-to-menu growth, subtract the menu counts directly. Compare root preparation times with nearby frame gaps and GC pauses. These measures can overlap.
 
-Pool enumeration is concurrent and can include temporary objects awaiting collection. Growth that persists across natural collections warrants investigation. Confirm with a repeatable workload and a control session. Large scans use background CPU and can affect process-wide allocation counters. The pool fields, delegate and iterator layouts and root hook are specific to Il2CppInterop 1.6.26 on EFT 48982. Check the log for unavailable measurements after a runtime change.
+Pool and delegate scans run concurrently with the game and can include temporary objects awaiting collection. Growth that persists across natural collections warrants investigation. Confirm with a repeatable workload and a control session. Large scans use background CPU and can affect process-wide allocation counters. Check the log for unavailable measurements after a runtime change.
 
 ## Separate discovery from measurement
 

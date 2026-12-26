@@ -3,6 +3,7 @@ using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Reflection;
+using System.Runtime.InteropServices;
 using EFT;
 using Il2CppInterop.Runtime.Injection;
 using Il2CppInterop.Runtime.InteropTypes;
@@ -52,24 +53,30 @@ internal sealed class RetentionProbe
         _recorder = new RetentionRecorder(path, cache == null ? null : Live, injected);
         _current = this;
         Attach(new MenuProbe());
-        var prepare = roots?.GetMethod("PrepareRoot", PrivateStatic, Type.EmptyTypes);
+        var prepare = roots?.GetMethod("GatherRoot", PrivateStatic, Type.EmptyTypes);
         if (prepare?.ReturnType == typeof(void))
             Attach(new RootProbe(prepare));
-        else warn("PrepareRoot unavailable. Asset-unload timings disabled.");
+        else warn("GatherRoot unavailable. Asset-unload timings disabled.");
         if (_roots == null) warn("Asset-unload root count unavailable.");
+
+        // Never start counting assignments unless we can also observe releases.
+        if (!Attach(new ReleaseProbe()) || !Attach(new AssignmentProbe()))
+            warn("Converted delegate counts unavailable.");
     }
 
-    private void Attach(ModulePatch patch)
+    private bool Attach(ModulePatch patch)
     {
         try
         {
             patch.Enable();
             _hooks.Add(patch);
+            return true;
         }
         catch (Exception error)
         {
             _warn($"Retention {patch.GetType().Name} unavailable ({error.GetType().Name}).");
             if (patch.TargetMethod != null) Disable(patch);
+            return false;
         }
     }
 
@@ -108,7 +115,31 @@ internal sealed class RetentionProbe
         }
     }
 
-    // PrepareRoot runs immediately before IL2CPP stops the world. Never walk the
+    // The native target owns the managed delegate. Its temporary wrapper can
+    // disappear while the callback is still subscribed. Never retain the target.
+    private sealed class AssignmentProbe() : ModulePatch(MyModInfo.MOD_GUID)
+    {
+        protected override MethodBase GetTargetMethod() =>
+            typeof(ClassInjector).GetMethod(nameof(ClassInjector.AssignGcHandle), [typeof(nint), typeof(GCHandle)])!;
+
+        [PatchPostfix]
+        private static void Assigned(nint pointer, GCHandle gcHandle)
+        {
+            if (_current is { } session && gcHandle.IsAllocated && gcHandle.Target is Delegate callback)
+                session._recorder.Delegates[pointer] = callback.Method;
+        }
+    }
+
+    private sealed class ReleaseProbe() : ModulePatch(MyModInfo.MOD_GUID)
+    {
+        protected override MethodBase GetTargetMethod() =>
+            typeof(ClassInjector).GetMethod("Finalize", [typeof(nint)])!;
+
+        [PatchPrefix]
+        private static void Releasing(nint ptr) => _current?._recorder.Delegates.TryRemove(ptr, out _);
+    }
+
+    // GatherRoot runs before IL2CPP stops the world. Never walk the
     // pool, format messages, write files or call Unity in its hooks.
     private sealed class RootProbe(MethodInfo target) : ModulePatch(MyModInfo.MOD_GUID)
     {

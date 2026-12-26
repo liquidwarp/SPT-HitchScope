@@ -7,11 +7,18 @@ HitchScope targets SPT 5.0 (EFT 48982). The four probe settings under `Recording
 | `MeasureHarmonyPatches` | `patch` | Eligible Harmony callbacks discovered during registration and startup |
 | `MeasureManagedUpdates` | `managed` | Plugin MonoBehaviour messages and managed coroutine steps |
 | `MeasureEftUpdates` | `eft` | Selected world, AI, movement and pathfinding calls |
-| `MeasureInteropRetention` | Separate retention CSV | Wrapper snapshots and asset-unload root preparation |
+| `MeasureInteropRetention` | Separate retention CSV | Wrapper snapshots, converted delegate targets and asset-unload root preparation |
 
 ## Retention targets
 
-[RetentionProbe](../RetentionProbe.cs) installs two independent SPT patches. The postfix on `MainMenuShowOperation.ActivatePreparedProfile()` flags the next Update for a menu snapshot. The prefix and postfix on `Il2CppInterop.Runtime.Injection.ManagedReferenceRoots.PrepareRoot()` time successful calls and read the prepared list count. This measures root preparation alone. The hook queues numbers without traversing the pool, enabling debug logging or triggering GC. These hooks are separate from callback timing and remain active when only retention recording is enabled. See [how to compare snapshots](DESIGN.md#il2cpp-retention).
+[RetentionProbe](../RetentionProbe.cs) uses four SPT patches on Il2CppInterop 1.6.30 (`c7ec9bc`). These hooks remain active when only retention recording is enabled. See [how to compare snapshots](DESIGN.md#il2cpp-retention).
+
+| Target | Hook | Measurement |
+| --- | --- | --- |
+| `MainMenuShowOperation.ActivatePreparedProfile()` | Postfix | Request a menu snapshot on the next Update. |
+| `ManagedReferenceRoots.GatherRoot()` | Prefix and postfix | Time successful root preparation and read the final `s_Live` count. The hook queues numbers without traversing the pool or forcing a collection. |
+| `ClassInjector.Finalize(IntPtr)` | Prefix | Remove the native target's entry before IL2CPP can reuse its address. |
+| `ClassInjector.AssignGcHandle(IntPtr, GCHandle)` | Postfix | Record the callback method when the assigned handle holds a managed delegate. Enable this hook only after the finalization hook succeeds. |
 
 ## Update targets
 
