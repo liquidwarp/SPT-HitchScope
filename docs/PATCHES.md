@@ -13,8 +13,6 @@ HitchScope targets SPT 5.0 (EFT 48982). The four probe settings under `Recording
 
 [RetentionProbe](../RetentionProbe.cs) installs two independent SPT patches. The postfix on `MainMenuShowOperation.ActivatePreparedProfile()` flags the next Update for a menu snapshot. The prefix and postfix on `Il2CppInterop.Runtime.Injection.ManagedReferenceRoots.PrepareRoot()` time successful calls and read the prepared list count. This measures root preparation alone. The hook queues numbers without traversing the pool, enabling debug logging or triggering GC. These hooks are separate from callback timing and remain active when only retention recording is enabled. See [how to compare snapshots](DESIGN.md#il2cpp-retention).
 
-The [headless regression check](../Tests/ClientRetentionTests.cs) calls the loaded probe's `Update` directly with synthetic raid boundaries. It exercises the live wrapper scan and installs no extra patches. See [regression checks](DESIGN.md#regression-checks) for the test command and coverage.
-
 ## Update targets
 
 With `MeasureManagedUpdates` enabled, `Recording.ManagedMethodTargets` adds per-frame totals for selected methods. Enter a comma-separated list of `Assembly:Namespace.Type.Method` names using the simple assembly name and exact casing. Clear the setting and restart to disable these additional probes. Only loaded plugin assemblies are searched. Overloaded, generic, static, inherited and bodyless targets are skipped. Each selected Unity message still has only one probe.

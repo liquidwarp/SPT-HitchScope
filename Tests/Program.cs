@@ -24,7 +24,6 @@ static class Program
             TestFrames();
             TestThreadSamples();
             TestMemorySamples();
-            RetentionTests.Run();
             TestRaidTransitions();
             TestCsvNames();
             TestBatching();

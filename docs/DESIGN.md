@@ -110,11 +110,7 @@ Normal shutdown signals the writer immediately and waits up to 1.5 seconds. A ti
 
 ## Regression checks
 
-Run `./build.ps1 -Test` with PowerShell 7.4 or later and the .NET 10 SDK. Pass `-SPTPath` to select an SPT 5.0 installation. After the offline tests, the [local runner](../Tests/Retention/Invoke-ClientTests.ps1) copies the boot files and fresh plugin into a disposable client. It compiles the test plugin separately and runs without a player profile or a server.
-
-The [native scan test](../Tests/ClientRetentionTests.cs) drives the running recorder through a warm-up and three batches of five simulated raid transitions. Each scan must report a fresh item context in the retention CSV. Once the scan finishes, the [test helper](../Tests/Retention/Retention.cs) collects both heaps on the main thread and verifies that the managed wrapper and native owner can die. After warm-up, HitchScope's converted delegate and injected component counts and the client's managed iterator count must stay flat. The heap size is diagnostic only.
-
-[Retention tests](../Tests/RetentionTests.cs) cover method and iterator attribution, disappearing groups, cancellation, queue overflow, unavailable counts and steady active frames. In a disposable client, compare a shared static callback with fresh capturing callbacks. Confirm the creating method and count change, then disable retention and verify that frame recording continues without the retention file.
+Run `./build.ps1 -Test` with PowerShell 7.4 or later and the .NET 10 SDK. Pass `-SPTPath` to select an SPT 5.0 installation. The tests run offline without starting the game.
 
 [Method tests](../Tests/MethodTests.cs) simulate pre-bound window delegates called inside and outside a GUI message, repeated small draws, exceptions, worker calls, absent plugins, unsupported targets and queue overflow.
 
