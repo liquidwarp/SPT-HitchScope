@@ -64,6 +64,22 @@ namespace BetterBepInEx
     }
 }
 
+internal static class GridStages
+{
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    internal static int Apply(int item) => TryGet(item, out int value) ? value : 0;
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static bool TryGet(int item, out int value)
+    {
+        if (item > 0) GC.KeepAlive(new byte[256]);
+        value = item + 1;
+        return item > 0;
+    }
+
+    internal static T Generic<T>(T item) => item;
+}
+
 internal static class MethodTests
 {
     internal static void Run()
@@ -142,7 +158,50 @@ internal static class MethodTests
         Check(data["402/BetterBepInEx.MenuWindow.DrawWindow"]["outer_calls"] == "2" &&
             data["404/BetterBepInEx.MenuWindow.DrawRow"]["calls"] == "10000", "Exception cleanup or interval reset");
         Console.WriteLine("PASS managed targets, pre-bound delegates, subthreshold rows, self totals and zero hot allocations");
+        TestStaticTargets();
         TestOverflow();
+    }
+
+    private static void TestStaticTargets()
+    {
+        var assembly = typeof(GridStages).Assembly;
+        string prefix = assembly.GetName().Name + ":";
+        string path = FilePath("static-methods");
+        using var writer = new CsvWriter(FilePath("static-frames"), methodPath: path);
+        var warnings = new List<string>();
+        var session = PatchInstrumentation.Start(warnings.Add, writer, patches: false);
+        try
+        {
+            session.ScanManaged([assembly], typeof(BetterBepInEx.Behaviour), "");
+            int before = session.Count;
+            Check(session.TargetCount == 0, "Static helpers must be opt-in");
+            session.ScanManaged([assembly], typeof(BetterBepInEx.Behaviour), PatchInstrumentation.DefaultTargets);
+            Check(session.Count == before && session.TargetCount == 0 && warnings.Count == 0,
+                "Absent default plugins should be ignored");
+            session.ScanManaged([assembly], typeof(BetterBepInEx.Behaviour),
+                $"{prefix}GridStages.TryGet, {prefix}GridStages.Missing, {prefix}GridStages.Apply, {prefix}GridStages.Apply, " +
+                $"{prefix}GridStages.Generic, {prefix}ExistingPatch.Postfix");
+            Check(session.Count == before + 2 && session.TargetCount == 2 && warnings.Count == 3 &&
+                warnings.Exists(message => message.Contains("GridStages.Missing")),
+                $"Expected two selected static helpers. {string.Join(", ", warnings)}");
+
+            writer.Record(500, Stopwatch.GetTimestamp(), 0, 0, true, default);
+            Check(GridStages.Apply(7) == 8 && GridStages.Apply(0) == 0, "Static result or out value changed");
+            var patches = session.Meter.FinishFrame(out var managed, out var eft);
+            Check(patches == default && managed.Calls == 4 && eft == default, "Wrong static helper accounting");
+            writer.Record(501, Stopwatch.GetTimestamp(), 0, 0, true, default, managed: managed);
+        }
+        finally { session.Stop(quitting: false); }
+        Check(writer.Stop() && writer.Error == null, "Static method writer failed");
+        var data = new Dictionary<string, Dictionary<string, string>>();
+        foreach (var row in ReadCsv(path)) data.Add(row["callback"], row);
+        var parent = data["GridStages.Apply"];
+        var child = data["GridStages.TryGet"];
+        Check(parent["calls"] == "2" && parent["outer_calls"] == "2" && child["calls"] == "2" &&
+            child["outer_calls"] == "0", "Static helper nesting");
+        Check(long.Parse(child["self_alloc_bytes"]) >= 256 && long.Parse(parent["self_alloc_bytes"]) < 256 &&
+            long.Parse(parent["alloc_bytes"]) >= 256, "Static child allocations counted twice");
+        Console.WriteLine("PASS opt-in static helpers, private out parameters, duplicate and patch exclusion, nested costs");
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]

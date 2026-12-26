@@ -20,7 +20,13 @@ internal sealed class PatchInstrumentation(Action<string> warn, CsvWriter writer
         "BetterBepInEx:BetterBepInEx.MenuWindow.DrawSidebar, " +
         "BetterBepInEx:BetterBepInEx.MenuWindow.DrawContent, " +
         "BetterBepInEx:BetterBepInEx.MenuWindow.DrawRow, " +
-        "BetterBepInEx:BetterBepInEx.Skin.Build";
+        "BetterBepInEx:BetterBepInEx.Skin.Build, " +
+        "Liquidwarp-MunitionsExpert:Liquidwarp.MunitionsExpert.AmmoBackgroundColor.GetItem, " +
+        "Liquidwarp-MunitionsExpert:Liquidwarp.MunitionsExpert.AmmoBoxExtensions.GetCartridgeTemplate, " +
+        "Liquidwarp-MunitionsExpert:Liquidwarp.MunitionsExpert.AmmoTemplateExtensions.GetPenetrationArmorClass, " +
+        "Liquidwarp-MunitionsExpert:Liquidwarp.MunitionsExpert.AmmoBackgroundColor.TryGet, " +
+        "Liquidwarp-MunitionsExpert:Liquidwarp.MunitionsExpert.AmmoBackgroundColor.ApplyColor, " +
+        "Liquidwarp-MunitionsExpert:Liquidwarp.MunitionsExpert.AmmoBackgroundColor.Apply";
 
     private const BindingFlags StaticMethods = BindingFlags.Static | BindingFlags.DeclaredOnly |
         BindingFlags.Public | BindingFlags.NonPublic;
@@ -83,8 +89,7 @@ internal sealed class PatchInstrumentation(Action<string> warn, CsvWriter writer
             try
             {
                 foreach (var method in type.GetMethods(StaticMethods))
-                    if (method.IsDefined(typeof(PatchPrefixAttribute)) || method.IsDefined(typeof(PatchPostfixAttribute)) ||
-                        method.IsDefined(typeof(PatchFinalizerAttribute))) session.Attach(method);
+                    if (IsPatchCallback(method)) session.Attach(method);
             }
             catch (Exception error) { session.ReportSkipped(type.Name, error); }
         }
@@ -155,6 +160,10 @@ internal sealed class PatchInstrumentation(Action<string> warn, CsvWriter writer
         }
     }
 
+    private static bool IsPatchCallback(MethodInfo method) =>
+        method.IsDefined(typeof(PatchPrefixAttribute)) || method.IsDefined(typeof(PatchPostfixAttribute)) ||
+        method.IsDefined(typeof(PatchFinalizerAttribute));
+
     private void AttachTarget(HashSet<Assembly> plugins, string target)
     {
         int colon = target.IndexOf(':');
@@ -172,11 +181,16 @@ internal sealed class PatchInstrumentation(Action<string> warn, CsvWriter writer
             try
             {
                 var type = assembly.GetType(target[(colon + 1)..dot]);
-                var method = type?.GetMethod(target[(dot + 1)..], InstanceMethods);
+                var method = type?.GetMethod(target[(dot + 1)..], InstanceMethods | StaticMethods);
                 if (type == null || method == null || method.Module.Assembly != assembly || type.IsGenericType ||
                     method.IsGenericMethod || method.IsAbstract || method.GetMethodBody() == null)
                 {
-                    warn($"Skipped {target} (no eligible instance method).");
+                    warn($"Skipped {target} (no eligible managed method).");
+                    return;
+                }
+                if (method.IsStatic && IsPatchCallback(method))
+                {
+                    warn($"Skipped {target} (SPT callback belongs to MeasureHarmonyPatches).");
                     return;
                 }
                 Attach(method, CallKind.Managed, track: true);
@@ -202,9 +216,10 @@ internal sealed class PatchInstrumentation(Action<string> warn, CsvWriter writer
 
     private void Attach(MethodInfo method, CallKind kind = CallKind.Patch, bool track = false)
     {
+        // Only explicitly selected managed helpers can be either static or instance methods.
+        if (!track && method.IsStatic != (kind == CallKind.Patch)) return;
         if (method.DeclaringType is not Type type || type == typeof(RegistrationProbe) ||
-            method.IsStatic != (kind == CallKind.Patch) || method.IsGenericMethod || type.IsGenericType ||
-            method.IsAbstract || _probes.ContainsKey(method)) return;
+            method.IsGenericMethod || type.IsGenericType || method.IsAbstract || _probes.ContainsKey(method)) return;
         ModulePatch? probe = null;
         try
         {

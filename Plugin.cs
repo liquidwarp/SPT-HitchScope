@@ -29,7 +29,7 @@ public sealed class Plugin : BasePlugin
         var managed = Config.Bind("Recording", "MeasureManagedUpdates", true,
             "Time plugin Unity messages and managed coroutine steps. Restart to apply.");
         var methods = Config.Bind("Recording", "ManagedMethodTargets", PatchInstrumentation.DefaultTargets,
-            "Comma-separated Assembly:Namespace.Type.Method entries. Records per-frame totals for unique instance " +
+            "Comma-separated Assembly:Namespace.Type.Method entries. Records per-frame totals for unique instance or static " +
             "methods of loaded plugins. Requires MeasureManagedUpdates. Clear to disable. Restart to apply.");
         var eft = Config.Bind("Recording", "MeasureEftUpdates", true,
             "Time selected EFT world, AI and movement methods. Restart to apply.");

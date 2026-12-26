@@ -104,6 +104,8 @@ The Unity thread is the sole producer for the three queues. One background threa
 | Callback details | 32,767 | Skip the incoming detail, increment the interval's `dropped_calls` and preserve the callback's contribution to the summary. |
 | Selected method totals | 16,383 | Skip the incoming method row, increment the interval's `dropped_methods` and preserve frame and callback accounting. |
 
+Selected instance and static methods use the same managed counters. Static helpers require an explicit [target entry](PATCHES.md#update-targets). A selected helper inside a Harmony callback contributes to managed totals and is subtracted from the patch's self cost.
+
 Selected method counters are allocated during probe registration. They retain inclusive totals and the number of entries at selected-method depth zero. The meter reuses existing per-callback self totals and counts. At frame close, it publishes one value snapshot per active selected callback before resetting counters. Unlike individual call details, these rows have no duration or allocation filter. The writer creates the methods file on the first drain with data. An unfinished final frame has no method totals.
 
 The writer creates new files without overwriting an existing session, writes headers, then drains the queues and flushes the files every five seconds. It reuses a string builder and formats numbers with invariant culture. Independent queues protect summary capacity during a detail burst. A batch can include callbacks from an interval still in progress.
