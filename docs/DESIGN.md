@@ -1,123 +1,67 @@
 # HitchScope measurement design
 
-HitchScope measures SPT 5.0 client Update intervals, main-thread CPU activity and synchronous work in Harmony callbacks, managed plugin updates and selected EFT methods. Frame summaries preserve the totals of frequent small calls. Filtered details preserve individual expensive calls without writing every invocation to disk.
-
-[Analysis guide](../AGENTS.md) · [Harmony patch inventory](PATCHES.md)
+HitchScope records the time between Unity Updates and attributes synchronous work on the main thread. Frame totals include frequent small calls even when none qualify for individual logging. See the [patch inventory](PATCHES.md) for coverage and the [analysis guide](../AGENTS.md) for interpreting CSVs.
 
 ## Interval boundaries
 
-[FrameRecorder](../Plugin.cs) reads `Stopwatch.GetTimestamp()` at Update and LateUpdate. The first Update establishes the origin after the startup patch scan. Update N+1 closes interval N and supplies its ending counters. FixedUpdate increments a counter between these boundaries. LateUpdate is a point inside the interval. Neither Unity callback marks screen presentation.
+[FrameRecorder](../Plugin.cs) starts the session clock during the first Update, once the startup scan finishes. [CsvWriter](../CsvWriter.cs) labels each interval with its opening frame number and closes it at the next Update. Physics ticks and callbacks that finish before that boundary belong to the open interval. LateUpdate provides an intermediate timestamp. Neither timestamp measures screen presentation.
 
-[CsvWriter.Record](../CsvWriter.cs) retains the opening frame number and timestamp. A completed callback takes that number until the next Update advances it. This also places physics work before Update N+1 in interval N. A rejected frame row still advances the baseline, so the next retained gap cannot absorb several missed intervals.
+- The opening Update sets `in_raid`. SPT and Fika games count as active at `Started`. The hideout uses a different player owner and stays outside this group.
+- The closing Update supplies focus, Unity heap usage and GC mode, and CoreCLR no-GC status. The writer takes differences for thread allocations, GC pauses and collection counts. Each Unity counter has an independent startup check and reports `-1` if unavailable.
+- [ThreadSample](../ThreadSample.cs) measures Windows kernel plus user time and cycles from Update to LateUpdate and to the next Update. Missing or decreasing counters yield `-1`. A short interval can read zero CPU time because of scheduling granularity.
 
-The Unity thread reads both runtimes. CoreCLR allocation and collection counters are cumulative and become deltas when the writer formats a row. The Unity collection count also becomes a delta. Heap occupancy and GC mode remain end-of-interval snapshots. Each Unity memory accessor is tried independently at startup because a release player can expose an interop wrapper whose native call is unavailable. A failed probe supplies `-1`.
-
-The last frame column, `clr_no_gc`, is 1 when CoreCLR reports `GCSettings.LatencyMode == GCLatencyMode.NoGCRegion` at the closing Update and 0 otherwise. Compare it with `unity_gc_mode` at that same instant. A region can start and end between samples. The flag identifies neither its owner nor the reason it ended.
-
-### CPU activity
-
-[ThreadSample](../ThreadSample.cs) reads the Windows calling thread at Update and LateUpdate. The writer subtracts the opening sample from the closing and intermediate samples. `GetThreadTimes` supplies kernel plus user time in 100 ns units. Scheduling granularity can make short intervals read zero or exceed elapsed time. `QueryThreadCycleTime` supplies a separate activity counter. Compare cycles with nearby frames on the same machine. Clock frequency and scheduling can change. A failed counter, decreasing value or missing boundary yields -1. No CPU sample identifies a wait reason.
-
-### Memory over time
-
-The CSV worker reads [MemorySample](../MemorySample.cs) about once per second, even when Unity stops updating. The first Update publishes the stopwatch origin. Samples before that point are skipped. Each `memory-<UTC stamp>.csv` row records the actual elapsed milliseconds at the beginning of the read. A late worker takes one current sample and leaves a gap. Shutdown takes a final sample if recording started. Only the worker touches the memory file.
-
-On Windows, [process memory counters](https://learn.microsoft.com/en-us/windows/win32/api/psapi/ns-psapi-process_memory_counters_ex) supply the working set and private commit. [GlobalMemoryStatusEx](https://learn.microsoft.com/en-us/windows/win32/api/sysinfoapi/ns-sysinfoapi-memorystatusex) supplies available physical memory. Failed calls leave their own fields at `-1`.
-
-[`GC.GetTotalAllocatedBytes(false)`](https://learn.microsoft.com/en-us/dotnet/api/system.gc.gettotalallocatedbytes) includes all managed threads, including the recorder. The approximate counter avoids the cost of a precise read. [`GC.GetGCMemoryInfo()`](https://learn.microsoft.com/en-us/dotnet/api/system.gcmemoryinfo) supplies the GC index and committed bytes. Before the first GC, the index is zero and the writer reports `-1` for committed bytes. Sampling never requests a collection.
-
-### IL2CPP retention
-
-`Recording.MeasureInteropRetention` defaults to `true`. Restart after changing it. Match `retention-<UTC stamp>.csv` to the other files by the entire suffix. [RetentionProbe](../RetentionProbe.cs) uses the frame recorder’s stopwatch origin. [RetentionRecorder](../RetentionRecorder.cs) reads managed weak targets on a separate below-normal-priority thread. It never requests a collection or calls Unity.
-
-| Phase | When HitchScope records it |
-| --- | --- |
-| `startup` | First Update outside a raid, unless a more specific transition occurs on that Update |
-| `menu` | Update following main-menu profile activation |
-| `loading` | First observed local or co-op game in Running, Runned or Starting status |
-| `raid_start` | First active Update. This is a boundary marker only. |
-| `raid_end` | First Update after the active game ends, unless the menu is already activating |
-| `asset_unload` | Completion of Il2CppInterop’s managed root preparation, including during a raid |
-
-`raid` counts observed starts. Loading before the first raid has index zero. For a snapshot, `elapsed_ms` marks the request and `scan_ms` is the worker’s elapsed scan time, repeated on each row. Group by timestamp and phase. The worker checks both the active state and raid number to discard interrupted or stale requests. A `cancelled` row has no counts. The 64-entry queue skips incoming events on overflow and reports drops at shutdown. Each completed event is flushed independently. Failure of this file leaves the other streams running.
-
-| Kind | Meaning of `assembly`, `name` and `count` |
-| --- | --- |
-| `total` | All live primary and displaced pool entries observed during the scan |
-| `wrapper` | Managed wrapper assembly and type. These rows partition the total. |
-| `delegate` | Live native targets of converted delegates, grouped by managed assembly and method. |
-| `iterator` | Assembly and type of the managed iterator inside an interop or BepInEx enumerator |
-| `injected` | Assembly and type of other registered injected objects, including components |
-| `roots` | Read `root_count` and `prepare_ms` for this asset unload. A missing root count is -1. |
-
-The Interop conversion cache uses weak handles. A native subscription can still keep a callback alive after its wrapper disappears. HitchScope tracks the target address and managed method from handle assignment until finalization. It never dereferences the address or stores the callback or its owner. Cache hits add no entries. The count excludes conversions made before the hooks started and direct native game methods.
-
-`prepare_ms` measures `GatherRoot()`, including the CoreCLR collection it requests. Interop gathers live wrappers before Unity stops the IL2CPP world. The timing excludes the rest of the unload.
-
-Only `wrapper` rows sum to `total`. For menu-to-menu growth, compare counts directly. `delta` uses the previous completed snapshot of any phase. See the [analysis guide](../AGENTS.md#trace-il2cpp-retention) for controls and timing comparisons.
-
-## Separate discovery from measurement
-
-| Component | Responsibility |
-| --- | --- |
-| [Plugin.cs](../Plugin.cs) | Own the Unity callbacks, counter accessors, first-Update scan and shutdown. |
-| [PatchInstrumentation.cs](../PatchInstrumentation.cs) | Resolve eligible methods, install and remove probes, assign callback identities and restrict measurement to the Unity thread. |
-| [PatchMeter.cs](../PatchMeter.cs) | Measure nested calls and aggregate per-call, per-callback and per-assembly costs. |
-| [CsvWriter.cs](../CsvWriter.cs) | Apply the detail filter, associate rows with intervals, buffer records and format the CSVs. |
-
-The recorder resolves names once. It stores raw identifiers until the writer escapes them. A callback's identity comes from its declaring assembly and method. Timing the callback directly keeps the ordinary game method between a prefix and postfix out of both measurements. Synchronous game calls and waits inside a callback remain part of its cost.
+The CSV worker takes a [memory sample](../MemorySample.cs) roughly once a second and at shutdown, even if Unity stalls. It timestamps actual reads without filling gaps. The approximate all-thread allocation counter avoids suspending the runtime. Committed bytes come from the last CoreCLR collection and stay unavailable until the first one.
 
 ## Nested accounting
 
-The three groups share the same cumulative counters. Each keeps separate active methods, assembly leaders, peaks and probe overhead. For example, a managed update that spends 10 ms in a world tick, including 2 ms in a measured patch, adds 8 ms to EFT and 2 ms to patches. The managed group receives only the work outside that tick.
-
-Each invocation carries a value-type sample in Harmony's `__state`. Entry saves the current frame totals, the thread's allocated bytes, the start timestamp and the running probe time. At exit the difference in frame totals represents completed descendants, including recursive calls. This avoids allocating a separate stack for accounting.
+[PatchMeter](../PatchMeter.cs) shares cumulative counters across Harmony callbacks, managed methods and EFT methods. The prefix saves them in a value-type sample. The finalizer subtracts completed descendants, including recursive calls, without allocating a stack per invocation.
 
 ```text
-duration      = end - start - probe ticks accumulated during the call
-self ticks    = duration - increase in frame callback ticks
-allocated     = thread allocated bytes at exit - thread allocated bytes at entry
-self bytes    = allocated - increase in frame callback bytes
+duration   = elapsed ticks minus measured nested probe work
+self ticks = duration minus the increase in completed self ticks
+bytes      = change in main-thread allocated bytes
+self bytes = bytes minus the increase in completed self bytes
 ```
 
-Only self costs enter the frame totals. Each child has already contributed its own self cost, so a grandchild is subtracted exactly once from its ancestor's inclusive duration. The detail filter uses inclusive duration and bytes. A slow parent can qualify through its children even when its own self cost is small.
+For a 10 ms EFT tick containing a 2 ms patch, EFT receives 8 ms and the patch receives 2 ms, after probe adjustments. The frame gap still includes recorder overhead. Probe counters cover entry and finalizer bookkeeping, leaving dispatch and changes to inlining unaccounted for.
 
-The probe counter measures work from prefix entry to the callback start timestamp and from finalizer entry through accounting and detail enqueueing. Enclosing calls subtract that measured work. The frame gap remains unchanged. Dispatch outside the hooks, timing calls and JIT decisions vary, so subtracting a fixed per-call estimate would introduce a second source of error.
+| Output | What the meter retains |
+| --- | --- |
+| Frames | Self costs for every completed call. Each group tracks peak calls and leading assemblies independently for time and bytes. The leading callback belongs to the winning assembly. |
+| Callbacks | Individual calls meeting either inclusive threshold, by default 500 µs or 4,096 bytes. A parent can qualify through its children. |
+| Methods | Inclusive and self totals for each active [selected method](PATCHES.md#update-targets), regardless of thresholds. `outer_calls` counts entries outside any other selected call. |
 
-## Three levels of aggregation
+At frame close the meter publishes value copies and resets only the counters it used. The writer opens the methods file on its first row. An unfinished interval can have callback details without frame or method totals.
 
-[PatchMeter.FinishFrame](../PatchMeter.cs) visits only callbacks used during the interval. Registration reserves list capacity. The first invocation adds a callback to the list, subsequent invocations update its counters, and frame completion resets the touched objects for reuse.
+## IL2CPP retention
 
-1. Each completed call competes for the global time and allocation peaks.
-2. Each callback accumulates self time, bytes and invocation count. Its totals compete within its assembly.
-3. The frame records the leading assembly for each metric and that assembly's leading callback. Time and allocation winners are independent.
+[RetentionProbe](../RetentionProbe.cs) queues transitions on the same session clock. Outside active raids, the first matching transition below requests a snapshot.
 
-The CSV contains a value snapshot of those results. The writer can consume it after the next frame has reused the counters. Adding columns should preserve the existing names and units so older sessions remain comparable.
+1. `menu` follows profile activation.
+2. `raid_end` follows the last active Update.
+3. `loading` marks entry into `Running`, `Runned` or `Starting`.
+4. `startup` covers the first Update if no other transition applies.
 
-## Bounded recording
+The first active Update increments the raid number and emits only a `raid_start` marker. [RetentionRecorder](../RetentionRecorder.cs) scans weak targets on a separate worker without calling Unity or forcing GC. It cancels stale scans when a raid starts or recording stops. The timestamp marks the request. Only completed scans advance the baseline for `delta`, regardless of phase.
 
-The Unity thread is the sole producer for the three queues. One background thread drains independent fixed arrays through [RingBuffer<T>](../CsvWriter.cs). The producer publishes a completed slot by advancing the volatile head. The consumer snapshots the head at the start of each drain and advances the tail only after consuming a slot. One unused slot distinguishes full from empty.
+- **Wrappers.** The worker enumerates primary and available displaced pool entries directly to avoid locking and copying the whole pool. Only `wrapper` counts partition `total`. Both `iterator` and `injected` rows describe wrappers already included in `total`. Missing pool access disables snapshots.
+- **Delegates.** A native subscription can outlive its wrapper. For native-owned callbacks the recorder keeps only an address and method from handle assignment to finalization. Conversions before attachment are invisible. When wrappers hold delegates directly, the scan reads those fields instead.
+- **Asset unloads.** The [root hooks](PATCHES.md#retention-targets) queue the duration and root count on completion, even during raids. `GatherRoot()` includes a CoreCLR collection, so its time can overlap GC pauses. The rest of the unload falls outside the measurement.
 
-| Stream | Usable rows | Overflow |
+## Buffering and failures
+
+The Unity thread writes to independent fixed queues so a burst of callback details cannot exhaust frame capacity. The CSV worker drains and flushes every five seconds and at shutdown. Each full queue drops the incoming row.
+
+| Stream | Usable rows | Effect of a drop |
 | --- | ---: | --- |
-| Frame summaries | 4,095 | Skip the incoming summary, advance the baseline and count the drop for the shutdown log. |
-| Callback details | 32,767 | Skip the incoming detail, increment the interval's `dropped_calls` and preserve the callback's contribution to the summary. |
-| Selected method totals | 16,383 | Skip the incoming method row, increment the interval's `dropped_methods` and preserve frame and callback accounting. |
+| Frames | 4,095 | Advance the baseline anyway so the next gap spans one interval. Report losses at shutdown. |
+| Callbacks | 32,767 | Increment `dropped_calls` and keep the summary contribution. |
+| Methods | 16,383 | Increment `dropped_methods` and keep other accounting intact. |
 
-Selected instance and static methods use the same managed counters. Static helpers require an explicit [target entry](PATCHES.md#update-targets). A selected helper inside a Harmony callback contributes to managed totals and is subtracted from the patch's self cost.
-
-Selected method counters are allocated during probe registration. They retain inclusive totals and the number of entries at selected-method depth zero. The meter reuses existing per-callback self totals and counts. At frame close, it publishes one value snapshot per active selected callback before resetting counters. Unlike individual call details, these rows have no duration or allocation filter. The writer creates the methods file on the first drain with data. An unfinished final frame has no method totals.
-
-The writer creates new files without overwriting an existing session, writes headers, then drains the queues and flushes the files every five seconds. It reuses a string builder and formats numbers with invariant culture. Independent queues protect summary capacity during a detail burst. A batch can include callbacks from an interval still in progress.
-
-Normal shutdown signals the writer immediately and waits up to 1.5 seconds. A timeout produces a warning. A crash can lose buffered data. A writer error reaches the next Update, which stops recording and requests probe cleanup.
+Retention uses a separate 64-event queue, flushes each event and reports drops at shutdown. A retention failure leaves frame recording running. A main writer error stops recording on the next Update. Shutdown waits up to 1.5 seconds per worker. A crash can lose buffered rows.
 
 ## Regression checks
 
-Run `./build.ps1 -Test` with PowerShell 7.4 or later and the .NET 10 SDK. Pass `-SPTPath` to select an SPT 5.0 installation. The tests run offline without starting the game.
+Run `./build.ps1 -Test` offline. [Recorder tests](../Tests/Program.cs) cover interval math, missing counters, retention, CSV output and queue boundaries. [Patch tests](../Tests/PatchTests.cs) check nested attribution, exceptions, probe removal and warmed-up overhead. [Method tests](../Tests/MethodTests.cs) cover selected helpers, repeated small calls and unsupported targets.
 
-[Method tests](../Tests/MethodTests.cs) simulate pre-bound window delegates called inside and outside a GUI message, repeated small draws, exceptions, worker calls, absent plugins, unsupported targets and queue overflow.
-
-[Recorder tests](../Tests/Program.cs) cover interval arithmetic, missing counters, CSV quoting, queue wraparound, overflow, batch timing and shutdown. [Patch tests](../Tests/PatchTests.cs) use synthetic callbacks in two assemblies to check attribution and measure warmed-up allocations.
-
-The overhead benchmark compares 10,000 nested calls with probes active and again after removal. Each measurement uses 25 warm-up iterations followed by 31 timed samples. Compare median wall times, parent self time and measured probe time on the same machine. The difference depends on workload and runtime optimization. Offline tests do not establish Unity counter availability or in-raid overhead.
+Verify Unity counter availability in the client. To estimate recording overhead, compare matching workloads with the relevant probes enabled and disabled.
